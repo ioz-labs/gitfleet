@@ -1119,7 +1119,14 @@ impl GitFleetApp {
                                 if manual {
                                     self.show_update_modal = true;
                                 } else if skipped.as_deref() != Some(ver.as_str()) {
+                                    // Startup / background check: announce the new version with
+                                    // the same popup (release notes, Update Now, Skip This
+                                    // Version, Later). Skipped versions stay silent.
                                     tracing::info!("GitFleet update available: v{ver}");
+                                    self.show_palette = false;
+                                    self.context_menu = None;
+                                    self.update_confirm_dirty = false;
+                                    self.show_update_modal = true;
                                 }
                             }
                         }
