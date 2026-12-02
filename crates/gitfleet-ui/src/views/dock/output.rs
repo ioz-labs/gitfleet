@@ -13,35 +13,41 @@ use iced::{Alignment, Element, Length};
 
 impl GitFleetApp {
     pub(crate) fn view_command_log_body(&self, p: Palette) -> Element<'_, Message> {
-        let entries = self.service.command_log.list();
         let q = self.command_log_query.trim().to_lowercase();
+        let filter_mode = self.command_log_filter;
 
-        let err_cnt = entries.iter().filter(|e| e.exit_code != Some(0)).count();
-        let slow_cnt = entries.iter().filter(|e| e.duration_ms >= 200).count();
-
-        let filtered: Vec<_> = entries
-            .iter()
-            .rev()
-            .filter(|e| match self.command_log_filter {
-                CommandLogFilter::All => true,
-                CommandLogFilter::Errors => e.exit_code != Some(0),
-                CommandLogFilter::Slow => e.duration_ms >= 200,
-            })
-            .filter(|e| {
-                q.is_empty()
-                    || e.command.to_lowercase().contains(&q)
-                    || e.repo_path
-                        .as_deref()
-                        .is_some_and(|rp| rp.to_lowercase().contains(&q))
-            })
-            .take(150)
-            .collect();
+        // Work on the shared log under its read lock and clone only the (≤150) visible rows,
+        // instead of cloning the entire history on every frame.
+        let (total_cnt, err_cnt, slow_cnt, filtered) =
+            self.service.command_log.with_entries(|entries| {
+                let err_cnt = entries.iter().filter(|e| e.exit_code != Some(0)).count();
+                let slow_cnt = entries.iter().filter(|e| e.duration_ms >= 200).count();
+                let filtered: Vec<gitfleet_core::CommandLogEntry> = entries
+                    .iter()
+                    .rev()
+                    .filter(|e| match filter_mode {
+                        CommandLogFilter::All => true,
+                        CommandLogFilter::Errors => e.exit_code != Some(0),
+                        CommandLogFilter::Slow => e.duration_ms >= 200,
+                    })
+                    .filter(|e| {
+                        q.is_empty()
+                            || e.command.to_lowercase().contains(&q)
+                            || e.repo_path
+                                .as_deref()
+                                .is_some_and(|rp| rp.to_lowercase().contains(&q))
+                    })
+                    .take(150)
+                    .cloned()
+                    .collect();
+                (entries.len(), err_cnt, slow_cnt, filtered)
+            });
 
         let mut toolbar_row = row![
             segmented_control(
                 p,
                 [
-                    SegmentItem::new(CommandLogFilter::All, "All").count(entries.len()),
+                    SegmentItem::new(CommandLogFilter::All, "All").count(total_cnt),
                     SegmentItem::new(CommandLogFilter::Errors, "Errors").count(err_cnt),
                     SegmentItem::new(CommandLogFilter::Slow, "Slow ≥200ms").count(slow_cnt),
                 ],
@@ -59,7 +65,7 @@ impl GitFleetApp {
         .spacing(space::SM)
         .align_y(Alignment::Center);
 
-        if !entries.is_empty() {
+        if total_cnt > 0 {
             let all_cmds: String = filtered
                 .iter()
                 .map(|e| e.command.as_str())
@@ -83,7 +89,7 @@ impl GitFleetApp {
 
         let toolbar = theme::dock_toolbar(p, toolbar_row);
 
-        if entries.is_empty() {
+        if total_cnt == 0 {
             return column![
                 toolbar,
                 theme::empty_state(
@@ -102,8 +108,8 @@ impl GitFleetApp {
         let selected_entry = self
             .selected_command_log_id
             .as_deref()
-            .and_then(|id| filtered.iter().copied().find(|e| e.id == id))
-            .or_else(|| filtered.first().copied());
+            .and_then(|id| filtered.iter().find(|e| e.id == id))
+            .or_else(|| filtered.first());
 
         let mut rows = column![].spacing(2);
         for e in &filtered {

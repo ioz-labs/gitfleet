@@ -258,6 +258,9 @@ impl GitFleetApp {
                     self.action_error = None;
                     return Task::none();
                 }
+                if self.invalid_repo_prompt.is_some() {
+                    return self.update(Message::InvalidRepoCancel);
+                }
                 if self.dragging_repo.is_some() || self.repo_drag_candidate.is_some() {
                     self.dragging_repo = None;
                     self.repo_drag_candidate = None;
@@ -582,6 +585,7 @@ impl GitFleetApp {
             }
             Message::WindowClosed(id) => {
                 self.detached_viewers.remove(&id);
+                crate::app::subscription::forget_window_cursor(id);
                 let kind = self.windows.remove(&id);
                 if kind == Some(WindowKind::Host) || self.windows.is_empty() {
                     return iced::exit();
@@ -785,35 +789,41 @@ impl GitFleetApp {
                 }
                 Task::none()
             }
-            Message::BackgroundTick => {
-                if self.drawer_tab == Some(DrawerTab::Terminal) {
-                    self.sync_terminal_snapshots();
-                }
-                // Throttled (every 2s) zero-leak external disk-change check for dirty Studio tabs (`S8`)
-                static DISK_SYNC_TICK: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                if DISK_SYNC_TICK
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    .is_multiple_of(8)
-                {
-                    for v in self.detached_viewers.values_mut() {
-                        if let Some(tab) = v.active_tab_mut()
-                            && tab.dirty
-                            && !tab.disk_conflict
-                            && let (Some(path), Some(expected_ver)) =
-                                (tab.file_path.as_deref(), tab.doc_version.as_deref())
-                            && gitfleet_docs::has_disk_version_changed(path, expected_ver)
-                        {
-                            tab.disk_conflict = true;
-                        }
+            Message::RemoteProgressTick => {
+                self.remote_progress = gitfleet_git::remote_progress_snapshot();
+                Task::none()
+            }
+            Message::StudioGitMarksTick => {
+                for v in self.detached_viewers.values_mut() {
+                    for tab in &mut v.tabs {
+                        tab.flush_git_marks_if_idle();
                     }
                 }
-                if self.service.settings().watch_filesystem {
-                    let refs_dirty = self.service.scheduler.take_git_refs_dirty();
-                    let fs_dirty = self.service.scheduler.take_fs_dirty();
-                    if (refs_dirty || fs_dirty)
-                        && let Some(repo) = self.current_repo()
+                Task::none()
+            }
+            Message::StudioDiskSyncTick => {
+                // Zero-leak external disk-change check for dirty Studio tabs (`S8`)
+                for v in self.detached_viewers.values_mut() {
+                    if let Some(tab) = v.active_tab_mut()
+                        && tab.dirty
+                        && !tab.disk_conflict
+                        && let (Some(path), Some(expected_ver)) =
+                            (tab.file_path.as_deref(), tab.doc_version.as_deref())
+                        && gitfleet_docs::has_disk_version_changed(path, expected_ver)
                     {
+                        tab.disk_conflict = true;
+                    }
+                }
+                Task::none()
+            }
+            Message::BackgroundTick => {
+                // Always consume watcher changes so the background poll stops signalling.
+                let changes = self.service.scheduler.take_watch_changes();
+                if self.service.settings().watch_filesystem
+                    && let Some(changes) = changes
+                {
+                    let refs_dirty = changes.refs;
+                    if let Some(repo) = self.current_repo() {
                         self.refresh_vault_summary();
                         let mut tasks = vec![self.load_status_task(repo.clone())];
                         if refs_dirty {
@@ -1448,6 +1458,12 @@ impl GitFleetApp {
             }
             Message::WindowFocused(win_id) => {
                 if self.windows.get(&win_id) == Some(&WindowKind::Host)
+                    && self.active_submodule.is_none()
+                    && let Some(id) = self.selected_repo.clone()
+                {
+                    self.detect_invalid_repo(&id);
+                }
+                if self.windows.get(&win_id) == Some(&WindowKind::Host)
                     && self.terminal_restore_focus
                 {
                     self.terminal_restore_focus = false;
@@ -1582,9 +1598,6 @@ impl GitFleetApp {
                     }
                     ConfirmAction::DestroyRepoVault => self.update(Message::DestroyRepoVault),
                     ConfirmAction::ForceCommit { push_after } => self.execute_commit(push_after),
-                    ConfirmAction::CommitAllWorkingTree { push_after } => {
-                        self.execute_commit_all(push_after)
-                    }
                     ConfirmAction::ExecuteMerge { target, mode } => {
                         self.update(Message::ExecuteMerge(target, mode))
                     }

@@ -1046,6 +1046,11 @@ impl GitFleetApp {
                     svc.git.unset_upstream(&repo.path, &branch).await
                 })
             }
+            Message::CreateInitialCommit => {
+                self.run_git_op("Initial Commit", move |svc, repo| async move {
+                    svc.git.create_initial_commit(&repo.path, "Initial commit").await
+                })
+            }
             Message::CreateBranchSubmitted => {
                 let name = self.branch_filter_query.trim().to_string();
                 if name.is_empty() {

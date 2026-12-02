@@ -6,6 +6,7 @@ pub mod diff;
 pub mod git_flow;
 pub mod history;
 pub mod models;
+pub mod progress;
 pub mod remotes;
 pub mod runner;
 pub mod status;
@@ -33,6 +34,9 @@ pub use diff::{
 };
 pub use git_flow::{GitFlowKind, GitFlowPrefixes, GitFlowState, normalize_flow_prefix};
 pub use models::*;
+pub use progress::{
+    RemoteOpKind, RemoteProgressSnapshot, remote_progress_snapshot, remote_progress_version,
+};
 pub use remotes::RemoteInfo;
 pub use status::{
     create_workspace_entry, delete_workspace_entry, duplicate_workspace_file,

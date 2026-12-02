@@ -14,7 +14,7 @@ use gitfleet_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoEntry {
@@ -789,6 +789,9 @@ fn list_workspaces_in(
 pub struct WorkspaceService {
     state: RwLock<WorkspaceConfig>,
     ownership: RwLock<WorkspaceOwnership>,
+    /// Open handle holding the OS-level exclusive lock on `<workspace>.lock`. The OS releases it
+    /// automatically when the process exits or crashes, so a lock can never go stale.
+    lock_file: Mutex<Option<std::fs::File>>,
     events: EventBus,
 }
 
@@ -826,12 +829,18 @@ impl WorkspaceService {
                 cfg.file_path = Some(home_path);
             }
         }
-        let own = Self::acquire_lock_for(cfg.file_path.as_deref());
+        let lock_target = cfg.file_path.clone();
         let svc = Self {
             state: RwLock::new(cfg),
-            ownership: RwLock::new(own),
+            ownership: RwLock::new(WorkspaceOwnership {
+                is_owner: true,
+                owner_pid: Some(std::process::id()),
+                lock_path: None,
+            }),
+            lock_file: Mutex::new(None),
             events,
         };
+        svc.acquire_lock(lock_target.as_deref());
         if migrated_paths {
             svc.auto_save();
         }
@@ -843,64 +852,131 @@ impl WorkspaceService {
     }
 
     fn release_current_lock(&self) {
-        if let Ok(own) = self.ownership.read()
-            && own.is_owner
-            && let Some(lp) = &own.lock_path
-        {
-            let _ = std::fs::remove_file(lp);
+        let held = self.lock_file.lock().ok().and_then(|mut g| g.take());
+        if let Some(file) = held {
+            let _ = file.unlock();
+            drop(file);
+            if let Ok(own) = self.ownership.read()
+                && let Some(lp) = &own.lock_path
+            {
+                let _ = std::fs::remove_file(lp);
+            }
         }
     }
 
-    fn acquire_lock_for(path: Option<&Path>) -> WorkspaceOwnership {
+    /// Acquires the OS lock for `path` (no-op when this process already holds it).
+    fn acquire_lock(&self, path: Option<&Path>) {
+        let target = path.map(lock_file_for);
+        let already_held = self.lock_file.lock().is_ok_and(|g| g.is_some())
+            && self
+                .ownership
+                .read()
+                .is_ok_and(|o| o.is_owner && o.lock_path == target);
+        if already_held {
+            return;
+        }
+        self.release_current_lock();
+        let (own, file) = Self::acquire_lock_for(path);
+        if let Ok(mut g) = self.lock_file.lock() {
+            *g = file;
+        }
+        if let Ok(mut o) = self.ownership.write() {
+            *o = own;
+        }
+    }
+
+    fn acquire_lock_for(path: Option<&Path>) -> (WorkspaceOwnership, Option<std::fs::File>) {
+        use std::io::Write;
+        let my_pid = std::process::id();
+        let unlocked = |lock_path: Option<PathBuf>| WorkspaceOwnership {
+            is_owner: true,
+            owner_pid: Some(my_pid),
+            lock_path,
+        };
         let Some(ws_path) = path else {
-            return WorkspaceOwnership {
-                is_owner: true,
-                owner_pid: Some(std::process::id()),
-                lock_path: None,
-            };
+            return (unlocked(None), None);
         };
         if let Some(parent) = ws_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let lock_path = lock_file_for(ws_path);
-        let my_pid = std::process::id();
-        if lock_path.exists()
-            && let Ok(txt) = std::fs::read_to_string(&lock_path)
-            && let Ok(other_pid) = txt.trim().parse::<u32>()
-            && other_pid != my_pid
-        {
-            // Another PID wrote the lock; still allow claiming via take_ownership
-            return WorkspaceOwnership {
-                is_owner: false,
-                owner_pid: Some(other_pid),
-                lock_path: Some(lock_path),
-            };
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            // Read-only location etc.: never block the user over an advisory lock.
+            return (unlocked(None), None);
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.write_all(my_pid.to_string().as_bytes());
+                let _ = file.flush();
+                (unlocked(Some(lock_path)), Some(file))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Genuinely held by another live GitFleet process.
+                let owner_pid = std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok());
+                (
+                    WorkspaceOwnership {
+                        is_owner: false,
+                        owner_pid,
+                        lock_path: Some(lock_path),
+                    },
+                    None,
+                )
+            }
+            // Filesystem without lock support (some network shares): treat as unlocked.
+            Err(std::fs::TryLockError::Error(_)) => (unlocked(None), None),
         }
-        let _ = std::fs::write(&lock_path, my_pid.to_string());
-        WorkspaceOwnership {
+    }
+
+    /// Re-tries the lock when another instance held it; succeeds as soon as that instance has
+    /// exited. Returns `true` when ownership was (re)gained.
+    pub fn try_reclaim_if_free(&self) -> bool {
+        if self.ownership().is_owner {
+            return false;
+        }
+        let path = self.current().file_path;
+        let (own, file) = Self::acquire_lock_for(path.as_deref());
+        if !own.is_owner {
+            return false;
+        }
+        if let Ok(mut g) = self.lock_file.lock() {
+            *g = file;
+        }
+        if let Ok(mut o) = self.ownership.write() {
+            *o = own.clone();
+        }
+        self.events.publish(AppEvent::WorkspaceOwnershipChanged {
+            owner_pid: own.owner_pid,
             is_owner: true,
-            owner_pid: Some(my_pid),
-            lock_path: Some(lock_path),
-        }
+        });
+        true
     }
 
     pub fn take_ownership(&self) -> WorkspaceOwnership {
         let path = self.current().file_path;
-        let my_pid = std::process::id();
-        let lock_path = path.as_deref().map(lock_file_for);
-        if let Some(lp) = &lock_path {
-            let _ = std::fs::write(lp, my_pid.to_string());
-        }
-        let next = WorkspaceOwnership {
-            is_owner: true,
-            owner_pid: Some(my_pid),
-            lock_path,
-        };
-        if let Ok(mut guard) = self.ownership.write() {
-            *guard = next.clone();
+        self.acquire_lock(path.as_deref());
+        let mut next = self.ownership();
+        if !next.is_owner {
+            // Explicit user override while another live instance still holds the OS lock.
+            next = WorkspaceOwnership {
+                is_owner: true,
+                owner_pid: Some(std::process::id()),
+                lock_path: next.lock_path,
+            };
+            if let Ok(mut guard) = self.ownership.write() {
+                *guard = next.clone();
+            }
         }
         self.events.publish(AppEvent::WorkspaceOwnershipChanged {
-            owner_pid: Some(my_pid),
+            owner_pid: next.owner_pid,
             is_owner: true,
         });
         next
@@ -1021,10 +1097,7 @@ impl WorkspaceService {
             repos: Vec::new(),
             ui: WorkspaceUiState::default(),
         };
-        let own = Self::acquire_lock_for(file_path.as_deref());
-        if let Ok(mut o) = self.ownership.write() {
-            *o = own;
-        }
+        self.acquire_lock(file_path.as_deref());
         if let Ok(mut guard) = self.state.write() {
             *guard = cfg.clone();
         }
@@ -1041,10 +1114,7 @@ impl WorkspaceService {
         self.release_current_lock();
         let mut cfg = WorkspaceConfig::default();
         cfg.file_path = home_workspace_path();
-        let own = Self::acquire_lock_for(cfg.file_path.as_deref());
-        if let Ok(mut o) = self.ownership.write() {
-            *o = own;
-        }
+        self.acquire_lock(cfg.file_path.as_deref());
         if let Ok(mut guard) = self.state.write() {
             *guard = cfg.clone();
         }
@@ -1511,10 +1581,7 @@ impl WorkspaceService {
         let json = serde_json::to_string_pretty(&cfg)?;
         std::fs::write(path, json)?;
         if changed_path {
-            let own = Self::acquire_lock_for(Some(path));
-            if let Ok(mut o) = self.ownership.write() {
-                *o = own;
-            }
+            self.acquire_lock(Some(path));
         }
         self.record_recent(&cfg.name, path);
         Ok(())
@@ -1533,10 +1600,7 @@ impl WorkspaceService {
         if switching {
             self.release_current_lock();
         }
-        let own = Self::acquire_lock_for(Some(path));
-        if let Ok(mut o) = self.ownership.write() {
-            *o = own;
-        }
+        self.acquire_lock(Some(path));
         if let Ok(mut guard) = self.state.write() {
             *guard = cfg.clone();
         }
@@ -1545,6 +1609,20 @@ impl WorkspaceService {
         }
         self.record_recent(&cfg.name, path);
         Ok(cfg)
+    }
+
+    /// Updates a repository's cached on-disk availability. Returns `true` when it changed.
+    pub fn set_repo_available(&self, repo_id: &RepoId, available: bool) -> bool {
+        let Ok(mut guard) = self.state.write() else {
+            return false;
+        };
+        match guard.repos.iter_mut().find(|r| &r.id == repo_id) {
+            Some(repo) if repo.available != available => {
+                repo.available = available;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn ownership(&self) -> WorkspaceOwnership {
@@ -1561,19 +1639,37 @@ impl WorkspaceService {
     pub fn lock_status(&self, paths: &[PathBuf]) -> HashMap<PathBuf, bool> {
         paths
             .iter()
-            .map(|p| (p.clone(), lock_file_for(p).exists()))
+            .map(|p| (p.clone(), is_lock_held(&lock_file_for(p))))
             .collect()
     }
 }
 
 impl Drop for WorkspaceService {
     fn drop(&mut self) {
-        if let Ok(own) = self.ownership.read()
-            && own.is_owner
-            && let Some(lp) = &own.lock_path
-        {
-            let _ = std::fs::remove_file(lp);
+        self.release_current_lock();
+    }
+}
+
+/// True when some process (including this one) currently holds the OS lock on `lock_path`.
+/// A leftover lock file from a crashed process is NOT considered held.
+fn is_lock_held(lock_path: &Path) -> bool {
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    else {
+        return false;
+    };
+    match f.try_lock() {
+        Ok(()) => {
+            let _ = f.unlock();
+            false
         }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
     }
 }
 
@@ -1762,6 +1858,34 @@ fn rename_group_in(cfg: &mut WorkspaceConfig, old_name: &str, new_name: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_lock_is_exclusive_and_never_stale() {
+        let dir = std::env::temp_dir().join(format!("gitfleet_ws_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("demo.gitfleet.json");
+
+        // A leftover lock file from a crashed process (dead PID, no OS lock) must not block.
+        std::fs::write(lock_file_for(&ws), "999999").unwrap();
+        assert!(!is_lock_held(&lock_file_for(&ws)));
+        let (own_a, file_a) = WorkspaceService::acquire_lock_for(Some(&ws));
+        assert!(own_a.is_owner);
+        assert!(file_a.is_some());
+        assert!(is_lock_held(&lock_file_for(&ws)));
+
+        // A second holder is refused while the first handle is alive...
+        let (own_b, file_b) = WorkspaceService::acquire_lock_for(Some(&ws));
+        assert!(!own_b.is_owner);
+        assert!(file_b.is_none());
+
+        // ...and succeeds as soon as it is released (process exit / crash closes the handle).
+        drop(file_a);
+        let (own_c, file_c) = WorkspaceService::acquire_lock_for(Some(&ws));
+        assert!(own_c.is_owner);
+        drop(file_c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn normalizes_and_builds_nested_group_ancestors_with_no_default_group() {

@@ -295,38 +295,92 @@ impl GitFleetApp {
         }
     }
 
-    pub(crate) fn try_commit(&mut self, push_after: bool) -> Task<Message> {
-        let raw = self.composed_commit_message();
-        let msg = raw.trim();
-        if msg.is_empty() {
-            self.report_action_error(
-                "Commit Failed",
-                "Commit message cannot be empty. Enter a commit message before committing.",
-                false,
-            );
-            return Task::none();
+    /// Checks whether workspace repository `id` still exists on disk as a Git repository, keeps its
+    /// `available` flag in sync, and — when it is the opened repository — raises the
+    /// "repository became invalid" prompt (unless the user already dismissed it).
+    /// Returns `true` when the repository is invalid.
+    pub(crate) fn detect_invalid_repo(&mut self, id: &gitfleet_core::RepoId) -> bool {
+        let Some(repo) = self
+            .service
+            .workspace
+            .current()
+            .repos
+            .into_iter()
+            .find(|r| &r.id == id)
+        else {
+            return false;
+        };
+        // Missing folder, or a folder that is no longer a Git repository (`.git` dir/file for
+        // normal repos & worktrees, `HEAD` for bare repositories).
+        let invalid = !repo.path.is_dir()
+            || !(repo.path.join(".git").exists() || repo.path.join("HEAD").is_file());
+        self.service.workspace.set_repo_available(id, !invalid);
+        if !invalid {
+            self.invalid_repo_dismissed.remove(id);
+            return false;
         }
+        if self.selected_repo.as_ref() == Some(id)
+            && self.active_submodule.is_none()
+            && self.invalid_repo_prompt.is_none()
+            && !self.invalid_repo_dismissed.contains(id)
+        {
+            self.context_menu = None;
+            self.invalid_repo_prompt = Some(crate::app::types::InvalidRepoPrompt {
+                repo_id: repo.id,
+                name: repo.name,
+                path: repo.path,
+            });
+        }
+        true
+    }
+
+    /// Leaves the host with no repository opened (after closing / removing the selected one).
+    pub(crate) fn clear_repo_selection(&mut self) {
+        self.selected_repo = None;
+        self.active_submodule = None;
+        self.service.scheduler.stop_watching();
+        self.branches.clear();
+        self.commits.clear();
+        self.commit_files.clear();
+        self.all_repo_files.clear();
+        self.clear_ignored_repo_cache();
+        self.diff_title = "No repository selected".into();
+        self.clear_diff_parsed_and_cache();
+        self.doc_loading = false;
+        self.open_doc_loaded_target = None;
+        self.open_doc_raw_text = None;
+        self.preview_hydrated = false;
+        self.editor_hydrated = false;
+        self.preview_state = crate::preview::PreviewState::Empty;
+        self.editor_content = text_editor::Content::new();
+        self.blame_scroll.reset_offsets();
+        self.persist_ui_prefs();
+    }
+
+    pub(crate) fn try_commit(&mut self, push_after: bool) -> Task<Message> {
+        // Nothing staged yet: open the same Commit dialog as "right-click repo → Commit…" (Local
+        // Changes pre-selected, all files checked, message carried over from the composer) instead
+        // of failing. Checked before the empty-message check so the user can type it in the dialog.
         if !self.amend_commit
             && let Some(st) = self.active_status()
             && st.staged_count == 0
         {
-            if st.unstaged_count > 0 {
-                let preview: Vec<String> = st
-                    .unstaged_files
-                    .iter()
-                    .take(6)
-                    .map(|f| f.path.clone())
-                    .collect();
-                self.pending_confirm = Some(PendingConfirm::commit_all_working_tree(
-                    st.unstaged_count,
-                    &preview,
-                    push_after,
-                ));
-                return Task::none();
+            if st.unstaged_count + st.untracked_count + st.conflict_count > 0
+                && let Some(repo_id) = self.selected_repo.clone()
+            {
+                return self.update(Message::OpenCommitModal(repo_id));
             }
             self.report_action_error(
                 "Nothing to Commit",
                 "Working tree is clean — there are no staged or modified changes to commit.",
+                false,
+            );
+            return Task::none();
+        }
+        if self.composed_commit_message().trim().is_empty() {
+            self.report_action_error(
+                "Commit Failed",
+                "Commit message cannot be empty. Enter a commit message before committing.",
                 false,
             );
             return Task::none();
@@ -346,34 +400,6 @@ impl GitFleetApp {
             return Task::none();
         }
         self.execute_commit(push_after)
-    }
-
-    pub(crate) fn execute_commit_all(&mut self, push_after: bool) -> Task<Message> {
-        let raw = self.composed_commit_message();
-        let msg = raw.trim().replace("\r\n", "\n");
-        if msg.is_empty() {
-            self.report_action_error(
-                "Commit Failed",
-                "Commit message cannot be empty. Enter a commit message before committing.",
-                false,
-            );
-            return Task::none();
-        }
-        let amend = self.amend_commit;
-        let sign = self.sign_commit;
-        self.clear_commit_composer();
-        self.amend_commit = false;
-        self.amend_target = None;
-        let label = if push_after {
-            "Commit All & Push"
-        } else {
-            "Commit All"
-        };
-        self.run_git_op(label, move |svc, repo| async move {
-            svc.git
-                .commit_all_changes_signed(&repo.path, &msg, amend, push_after, sign)
-                .await
-        })
     }
 
     pub(crate) fn execute_commit(&mut self, push_after: bool) -> Task<Message> {

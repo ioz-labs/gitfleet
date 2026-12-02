@@ -370,39 +370,61 @@ pub(crate) fn render_search_sidebar<'a>(
     }
 
     let active_file_path = v.active_tab().and_then(|t| t.file_path.as_ref());
-    let mut results_col = column![].spacing(2).width(Length::Fill);
 
+    // Flatten all result rows into cheap descriptors, then build widgets only for the rows in the
+    // scroll window (up to ~2000 matches were previously rebuilt on every frame).
+    let mut flat: Vec<SearchRow> = Vec::new();
     if !v.search_result.matched_files.is_empty() {
-        let files_chev: Element<'a, Message> = if v.search_files_collapsed {
-            icons::chevron_right(11.0, p.text_muted).into()
-        } else {
-            icons::chevron_down(11.0, p.text_muted).into()
-        };
-        results_col = results_col.push(
-            button(
-                row![
-                    files_chev,
-                    text(format!("Files ({})", v.search_result.matched_files.len()))
-                        .size(type_scale::BADGE)
-                        .color(p.text_muted)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-            )
-            .padding([3, 4])
-            .width(Length::Fill)
-            .style(theme::vscode_icon_btn(p, false))
-            .on_press(Message::Detached(
-                win_id,
-                DetachedAction::ToggleSearchFilesSection,
-            )),
-        );
-
+        flat.push(SearchRow::FilesHeader);
         if !v.search_files_collapsed {
             let max_show = if v.search_query.is_empty() { 120 } else { 30 };
-            for (rel, abs) in v.search_result.matched_files.iter().take(max_show) {
+            let n = v.search_result.matched_files.len().min(max_show);
+            flat.extend((0..n).map(SearchRow::File));
+        }
+    }
+    if !v.search_result.groups.is_empty() {
+        if !v.search_result.matched_files.is_empty() {
+            flat.push(SearchRow::Rule);
+        }
+        for (gi, group) in v.search_result.groups.iter().enumerate() {
+            flat.push(SearchRow::Group(gi));
+            if !v.search_collapsed_groups.contains(&group.file_path) {
+                flat.extend((0..group.matches.len()).map(|mi| SearchRow::Match(gi, mi)));
+            }
+        }
+    }
+
+    let build_row = |row_desc: SearchRow| -> Element<'a, Message> {
+        match row_desc {
+            SearchRow::FilesHeader => {
+                let files_chev: Element<'a, Message> = if v.search_files_collapsed {
+                    icons::chevron_right(11.0, p.text_muted).into()
+                } else {
+                    icons::chevron_down(11.0, p.text_muted).into()
+                };
+                button(
+                    row![
+                        files_chev,
+                        text(format!("Files ({})", v.search_result.matched_files.len()))
+                            .size(type_scale::BADGE)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .padding([3, 4])
+                .width(Length::Fill)
+                .style(theme::vscode_icon_btn(p, false))
+                .on_press(Message::Detached(
+                    win_id,
+                    DetachedAction::ToggleSearchFilesSection,
+                ))
+                .into()
+            }
+            SearchRow::File(i) => {
+                let (rel, abs) = &v.search_result.matched_files[i];
                 let fname = rel.rsplit('/').next().unwrap_or(rel);
                 let dir = parent_dir(rel);
                 let is_open = active_file_path == Some(abs);
@@ -427,174 +449,195 @@ pub(crate) fn render_search_sidebar<'a>(
                     );
                 }
 
-                results_col = results_col.push(
-                    button(theme::clipped_line(file_row, Length::Fill))
-                        .padding([3, 8])
-                        .width(Length::Fill)
-                        .style(theme::repo_row_btn(p, is_open))
-                        .on_press(Message::Detached(
-                            win_id,
-                            DetachedAction::OpenSearchFile(abs.clone()),
-                        )),
-                );
-            }
-        }
-    }
-
-    if !v.search_result.groups.is_empty() {
-        if !v.search_result.matched_files.is_empty() {
-            results_col = results_col.push(
-                container(horizontal_rule(1).style(theme::subtle_rule(p))).padding([4, 0]),
-            );
-        }
-
-        for group in &v.search_result.groups {
-            let collapsed = v.search_collapsed_groups.contains(&group.file_path);
-            let fname = group
-                .file_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&group.file_path);
-            let dir = parent_dir(&group.file_path);
-            let is_open = active_file_path == Some(&group.abs_path);
-            let lang = CodeLanguage::from_path(&group.abs_path);
-
-            let chev: Element<'a, Message> = if collapsed {
-                icons::chevron_right(11.0, p.text_muted).into()
-            } else {
-                icons::chevron_down(11.0, p.text_muted).into()
-            };
-
-            let mut label_row = row![
-                container(lang_tag(lang, theme_mode)).width(Length::Fixed(20.0)),
-                text(fname)
-                    .size(type_scale::CAPTION)
-                    .color(if is_open { p.accent_fg } else { p.text_primary })
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(3)
-            .align_y(Alignment::Center);
-
-            if !dir.is_empty() {
-                label_row = label_row.push(
-                    text(dir)
-                        .size(type_scale::BADGE)
-                        .color(p.text_muted)
-                        .wrapping(text::Wrapping::None),
-                );
-            }
-
-            let mut hdr_row = row![
-                button(chev)
-                    .padding([3, 3])
-                    .style(theme::vscode_icon_btn(p, false))
-                    .on_press(Message::Detached(
-                        win_id,
-                        DetachedAction::ToggleSearchGroup(group.file_path.clone()),
-                    )),
-                button(theme::clipped_line(label_row, Length::Fill))
-                    .padding([3, 4])
+                button(theme::clipped_line(file_row, Length::Fill))
+                    .padding([3, 8])
                     .width(Length::Fill)
                     .style(theme::repo_row_btn(p, is_open))
                     .on_press(Message::Detached(
                         win_id,
-                        DetachedAction::OpenSearchFile(group.abs_path.clone()),
-                    )),
-                theme::badge(
-                    format!("{}", group.matches.len()),
-                    p.surface_card,
-                    p.text_muted,
-                    p.border_subtle,
-                    false,
-                ),
-            ]
-            .spacing(2)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-
-            if v.search_show_replace && !v.search_query.is_empty() {
-                hdr_row = hdr_row.push(tip(
-                    button(icons::swap_arrows(11.0, p.accent_fg))
-                        .padding([2, 4])
-                        .style(theme::vscode_icon_btn(p, false))
-                        .on_press(Message::Detached(
-                            win_id,
-                            DetachedAction::ReplaceInSearchFile(group.abs_path.clone()),
-                        )),
-                    format!("Replace {} match(es) in {fname}", group.matches.len()),
-                    tooltip::Position::Left,
-                    p,
-                ));
+                        DetachedAction::OpenSearchFile(abs.clone()),
+                    ))
+                    .into()
             }
+            SearchRow::Rule => container(horizontal_rule(1).style(theme::subtle_rule(p)))
+                .padding([4, 0])
+                .into(),
+            SearchRow::Group(gi) => {
+                let group = &v.search_result.groups[gi];
+                let collapsed = v.search_collapsed_groups.contains(&group.file_path);
+                let fname = group
+                    .file_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&group.file_path);
+                let dir = parent_dir(&group.file_path);
+                let is_open = active_file_path == Some(&group.abs_path);
+                let lang = CodeLanguage::from_path(&group.abs_path);
 
-            results_col = results_col.push(hdr_row);
+                let chev: Element<'a, Message> = if collapsed {
+                    icons::chevron_right(11.0, p.text_muted).into()
+                } else {
+                    icons::chevron_down(11.0, p.text_muted).into()
+                };
 
-            if !collapsed {
-                for m in &group.matches {
-                    let snippet =
-                        render_highlighted_snippet(&m.line_text, m.col_start, m.col_end, p);
-                    let mut match_row = row![
-                        button(
-                            row![
-                                text(format!("{:>4}", m.line_number))
-                                    .size(type_scale::BADGE)
-                                    .font(theme::CODE_FONT)
-                                    .color(p.text_muted)
-                                    .wrapping(text::Wrapping::None),
-                                snippet,
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center)
-                            .width(Length::Fill),
-                        )
-                        .padding([2, 6])
-                        .width(Length::Fill)
+                let mut label_row = row![
+                    container(lang_tag(lang, theme_mode)).width(Length::Fixed(20.0)),
+                    text(fname)
+                        .size(type_scale::CAPTION)
+                        .color(if is_open { p.accent_fg } else { p.text_primary })
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center);
+
+                if !dir.is_empty() {
+                    label_row = label_row.push(
+                        text(dir)
+                            .size(type_scale::BADGE)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    );
+                }
+
+                let mut hdr_row = row![
+                    button(chev)
+                        .padding([3, 3])
                         .style(theme::vscode_icon_btn(p, false))
                         .on_press(Message::Detached(
                             win_id,
-                            DetachedAction::OpenSearchMatch {
-                                path: group.abs_path.clone(),
-                                line_number: m.line_number,
-                                col_start: m.col_start,
-                                col_end: m.col_end,
-                            },
+                            DetachedAction::ToggleSearchGroup(group.file_path.clone()),
                         )),
-                    ]
-                    .spacing(2)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill);
+                    button(theme::clipped_line(label_row, Length::Fill))
+                        .padding([3, 4])
+                        .width(Length::Fill)
+                        .style(theme::repo_row_btn(p, is_open))
+                        .on_press(Message::Detached(
+                            win_id,
+                            DetachedAction::OpenSearchFile(group.abs_path.clone()),
+                        )),
+                    theme::badge(
+                        format!("{}", group.matches.len()),
+                        p.surface_card,
+                        p.text_muted,
+                        p.border_subtle,
+                        false,
+                    ),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
 
-                    if v.search_show_replace && !v.search_query.is_empty() {
-                        match_row = match_row.push(tip(
-                            button(
-                                text("→")
-                                    .size(type_scale::BADGE)
-                                    .font(theme::CODE_FONT)
-                                    .color(p.text_muted),
-                            )
-                            .padding([1, 4])
+                if v.search_show_replace && !v.search_query.is_empty() {
+                    hdr_row = hdr_row.push(tip(
+                        button(icons::swap_arrows(11.0, p.accent_fg))
+                            .padding([2, 4])
                             .style(theme::vscode_icon_btn(p, false))
                             .on_press(Message::Detached(
                                 win_id,
-                                DetachedAction::ReplaceSingleSearchMatch {
-                                    path: group.abs_path.clone(),
-                                    line_number: m.line_number,
-                                },
+                                DetachedAction::ReplaceInSearchFile(group.abs_path.clone()),
                             )),
-                            format!("Replace on line {}", m.line_number),
-                            tooltip::Position::Left,
-                            p,
-                        ));
-                    }
+                        format!("Replace {} match(es) in {fname}", group.matches.len()),
+                        tooltip::Position::Left,
+                        p,
+                    ));
+                }
+                hdr_row.into()
+            }
+            SearchRow::Match(gi, mi) => {
+                let group = &v.search_result.groups[gi];
+                let m = &group.matches[mi];
+                let snippet = render_highlighted_snippet(&m.line_text, m.col_start, m.col_end, p);
+                let mut match_row = row![
+                    button(
+                        row![
+                            text(format!("{:>4}", m.line_number))
+                                .size(type_scale::BADGE)
+                                .font(theme::CODE_FONT)
+                                .color(p.text_muted)
+                                .wrapping(text::Wrapping::None),
+                            snippet,
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                    )
+                    .padding([2, 6])
+                    .width(Length::Fill)
+                    .style(theme::vscode_icon_btn(p, false))
+                    .on_press(Message::Detached(
+                        win_id,
+                        DetachedAction::OpenSearchMatch {
+                            path: group.abs_path.clone(),
+                            line_number: m.line_number,
+                            col_start: m.col_start,
+                            col_end: m.col_end,
+                        },
+                    )),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
 
-                    results_col = results_col.push(container(match_row).padding(iced::Padding {
+                if v.search_show_replace && !v.search_query.is_empty() {
+                    match_row = match_row.push(tip(
+                        button(
+                            text("→")
+                                .size(type_scale::BADGE)
+                                .font(theme::CODE_FONT)
+                                .color(p.text_muted),
+                        )
+                        .padding([1, 4])
+                        .style(theme::vscode_icon_btn(p, false))
+                        .on_press(Message::Detached(
+                            win_id,
+                            DetachedAction::ReplaceSingleSearchMatch {
+                                path: group.abs_path.clone(),
+                                line_number: m.line_number,
+                            },
+                        )),
+                        format!("Replace on line {}", m.line_number),
+                        tooltip::Position::Left,
+                        p,
+                    ));
+                }
+
+                container(match_row)
+                    .padding(iced::Padding {
                         top: 0.0,
                         right: 0.0,
                         bottom: 0.0,
                         left: 10.0,
-                    }));
-                }
+                    })
+                    .into()
             }
+        }
+    };
+
+    let mut results_col = column![].spacing(0).width(Length::Fill);
+    if !flat.is_empty() {
+        let total = flat.len();
+        let max_scroll = (total as f32 * SEARCH_ROW_H - v.search_viewport_h).max(0.0);
+        let scroll_y = v.search_scroll_y.clamp(0.0, max_scroll);
+        let first = ((scroll_y / SEARCH_ROW_H).floor() as usize)
+            .saturating_sub(SEARCH_OVERSCAN)
+            .min(total);
+        let visible = (v.search_viewport_h / SEARCH_ROW_H).ceil() as usize + 2 * SEARCH_OVERSCAN;
+        let last = (first + visible).min(total);
+        if first > 0 {
+            results_col =
+                results_col.push(Space::with_height(Length::Fixed(first as f32 * SEARCH_ROW_H)));
+        }
+        for r in flat.into_iter().skip(first).take(last - first) {
+            results_col = results_col.push(
+                container(build_row(r))
+                    .height(Length::Fixed(SEARCH_ROW_H))
+                    .align_y(Alignment::Center),
+            );
+        }
+        if last < total {
+            results_col = results_col.push(Space::with_height(Length::Fixed(
+                (total - last) as f32 * SEARCH_ROW_H,
+            )));
         }
     } else if v.search_has_run && !v.search_running && v.search_result.matched_files.is_empty() {
         results_col = results_col.push(
@@ -612,7 +655,11 @@ pub(crate) fn render_search_sidebar<'a>(
             form_col,
             horizontal_rule(1).style(theme::subtle_rule(p)),
             summary_row,
-            slim_scroll(results_col, p).height(Length::Fill),
+            slim_scroll(results_col, p)
+                .height(Length::Fill)
+                .on_scroll(move |vp| {
+                    Message::Detached(win_id, DetachedAction::SearchResultsScrolled(vp))
+                }),
         ]
         .spacing(6)
         .width(Length::Fill)
@@ -625,31 +672,54 @@ pub(crate) fn render_search_sidebar<'a>(
     .into()
 }
 
+const SEARCH_ROW_H: f32 = 24.0;
+const SEARCH_OVERSCAN: usize = 12;
+
+#[derive(Clone, Copy)]
+enum SearchRow {
+    FilesHeader,
+    File(usize),
+    Rule,
+    Group(usize),
+    Match(usize, usize),
+}
+
+/// Byte offset of the `ch_idx`-th char of `s` (or `s.len()` past the end).
+fn byte_at(s: &str, ch_idx: usize) -> usize {
+    s.char_indices().nth(ch_idx).map_or(s.len(), |(b, _)| b)
+}
+
 fn render_highlighted_snippet<'a>(
-    line: &str,
+    line: &'a str,
     col_start: usize,
     col_end: usize,
     p: Palette,
 ) -> Element<'a, Message> {
-    let chars: Vec<char> = line.chars().collect();
-    let leading_ws = chars.iter().take_while(|c| c.is_whitespace()).count();
-    let trimmed = &chars[leading_ws..];
+    let leading_ws = line.chars().take_while(|c| c.is_whitespace()).count();
+    let trimmed = &line[byte_at(line, leading_ws)..];
+    let trimmed_len = trimmed.chars().count();
 
-    let rel_start = col_start.saturating_sub(leading_ws).min(trimmed.len());
+    let rel_start = col_start.saturating_sub(leading_ws).min(trimmed_len);
     let rel_end = col_end
         .saturating_sub(leading_ws)
-        .clamp(rel_start, trimmed.len());
+        .clamp(rel_start, trimmed_len);
 
     let (window_start, prefix_ellipsis) = if rel_start > 18 {
         (rel_start.saturating_sub(10), true)
     } else {
         (0, false)
     };
-    let window_end = (window_start + 72).min(trimmed.len()).max(rel_end);
+    let window_end = (window_start + 72).min(trimmed_len).max(rel_end);
 
-    let before: String = trimmed[window_start..rel_start].iter().collect();
-    let matched: String = trimmed[rel_start..rel_end].iter().collect();
-    let after: String = trimmed[rel_end..window_end].iter().collect();
+    let (b_ws, b_s, b_e, b_we) = (
+        byte_at(trimmed, window_start),
+        byte_at(trimmed, rel_start),
+        byte_at(trimmed, rel_end),
+        byte_at(trimmed, window_end),
+    );
+    let before: &'a str = &trimmed[b_ws..b_s];
+    let matched: &'a str = &trimmed[b_s..b_e];
+    let after: &'a str = &trimmed[b_e..b_we];
 
     let mut r = row![].spacing(0).align_y(Alignment::Center);
     if prefix_ellipsis {
@@ -701,4 +771,18 @@ fn render_highlighted_snippet<'a>(
     }
 
     theme::clipped_line(r, Length::Fill)
+}
+
+#[cfg(test)]
+mod snippet_tests {
+    use super::byte_at;
+
+    #[test]
+    fn byte_at_handles_multibyte_chars() {
+        let s = "  héllo «tiếng» việt";
+        assert_eq!(byte_at(s, 0), 0);
+        assert_eq!(&s[byte_at(s, 2)..byte_at(s, 7)], "héllo");
+        assert_eq!(&s[byte_at(s, 8)..byte_at(s, 15)], "«tiếng»");
+        assert_eq!(byte_at(s, 999), s.len());
+    }
 }

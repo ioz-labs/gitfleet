@@ -469,6 +469,10 @@ pub(crate) enum Message {
     OpenHomeWorkspace,
     DeleteWorkspace(PathBuf),
     TakeWorkspaceOwnership,
+    /// Empty repository: create an empty root commit on the unborn branch.
+    CreateInitialCommit,
+    /// Periodic retry while another instance holds the workspace lock.
+    WorkspaceLockRetryTick,
     OpenCloneModal(Option<String>),
     CloseCloneModal,
     CloneUrlChanged(String),
@@ -488,6 +492,11 @@ pub(crate) enum Message {
         result: Result<gitfleet_git::CloneOutcome, String>,
     },
     LocateRepo(RepoId),
+    /// Invalid-repository prompt actions.
+    InvalidRepoRemove,
+    InvalidRepoClose,
+    InvalidRepoLocate,
+    InvalidRepoCancel,
     LocateRepoPicked(RepoId, Option<PathBuf>),
     ApplyPrefixRelocation,
     DismissPrefixRelocation,
@@ -635,6 +644,12 @@ pub(crate) enum Message {
 
     // Milestone 6: Background Tick, Watcher, Scheduled Fetch, Settings & Diagnostics
     BackgroundTick,
+    /// Live push / fetch / pull progress changed (see `gitfleet_git::progress`).
+    RemoteProgressTick,
+    /// Every 2s while a Studio tab has unsaved edits: detect external disk changes (`S8`).
+    StudioDiskSyncTick,
+    /// Short timer while Studio tabs have deferred gutter Git marks to recompute.
+    StudioGitMarksTick,
     ToggleSettingsModal,
     SetSettingsTab(SettingsTab),
     SettingsFontFilterChanged(String),

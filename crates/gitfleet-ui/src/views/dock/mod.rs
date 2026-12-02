@@ -93,7 +93,7 @@ impl GitFleetApp {
         } else {
             None
         };
-        let log_count = self.service.command_log.list().len();
+        let log_count = self.service.command_log.len();
         let output_badge = (log_count > 0).then(|| (log_count.to_string(), None));
 
         let tabs_strip = slim_strip_h(

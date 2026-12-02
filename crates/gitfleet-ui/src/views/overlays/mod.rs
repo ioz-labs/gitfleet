@@ -13,6 +13,7 @@ mod error_modal;
 pub(crate) mod file_ops_modal;
 pub(crate) mod fuzzy;
 mod git_flow_modal;
+mod invalid_repo_modal;
 mod merge_modal;
 pub(crate) mod rebase_modal;
 mod rename_branch_modal;

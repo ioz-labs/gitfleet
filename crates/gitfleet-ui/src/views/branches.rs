@@ -645,6 +645,12 @@ impl GitFleetApp {
                     .unwrap_or_default();
                 let head_checked = self.graph_checked_branches.is_empty()
                     || self.graph_checked_branches.contains("HEAD");
+                // Empty repository (fresh init / clone of an empty remote): HEAD names a branch
+                // that has no commit yet, so `git branch` lists nothing.
+                let unborn_branch = self
+                    .active_status()
+                    .filter(|s| !s.detached && s.head_oid.is_none())
+                    .and_then(|s| s.branch.clone());
                 rows.push(
                     container(
                         row![
@@ -665,7 +671,13 @@ impl GitFleetApp {
                                     text("HEAD")
                                         .size(type_scale::BODY)
                                         .color(p.text_primary),
-                                    if !head_oid_short.is_empty() {
+                                    if let Some(b) = &unborn_branch {
+                                        Element::from(
+                                            text(format!("→ {b} · no commits yet"))
+                                                .size(type_scale::CAPTION)
+                                                .color(p.warning_fg),
+                                        )
+                                    } else if !head_oid_short.is_empty() {
                                         Element::from(
                                             text(format!("({head_oid_short})"))
                                                 .size(type_scale::CAPTION)
@@ -684,6 +696,24 @@ impl GitFleetApp {
                             .padding([tree::ROW_PAD_V, tree::ROW_PAD_H])
                             .style(theme::repo_row_btn(p, false))
                             .on_press(Message::ToggleGraphBranch("HEAD".into())),
+                            if unborn_branch.is_some() {
+                                tip(
+                                    button(
+                                        text("Initial Commit")
+                                            .size(type_scale::CAPTION)
+                                            .color(p.accent_fg)
+                                            .wrapping(text::Wrapping::None),
+                                    )
+                                    .padding([2, 6])
+                                    .style(theme::subtle_btn(p))
+                                    .on_press(Message::CreateInitialCommit),
+                                    "Create an empty first commit so this branch exists and can be pushed / branched from. (Or just stage files and commit.) Use + to rename the branch before the first commit.",
+                                    tooltip::Position::Right,
+                                    p,
+                                )
+                            } else {
+                                Space::with_width(Length::Shrink).into()
+                            },
                         ]
                         .spacing(0)
                         .align_y(Alignment::Center),

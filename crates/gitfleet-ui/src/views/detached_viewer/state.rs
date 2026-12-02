@@ -128,6 +128,20 @@ pub(crate) struct StudioCreateEntryModal {
     pub(crate) error: Option<String>,
 }
 
+/// `((query, limit, active tab id), symbols with fuzzy positions)`
+pub(crate) type QuickOpenSymCache = ((String, usize, Option<u64>), Vec<(DocumentSymbol, Vec<usize>)>);
+/// `((query, explorer_rev, show_ignored), sorted matches as (rel_path, is_ignored))`
+pub(crate) type ExplorerFilterCache = ((String, u64, bool), std::rc::Rc<Vec<(String, bool)>>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickOpenKey {
+    query: String,
+    limit: usize,
+    explorer_rev: u64,
+    show_ignored: bool,
+    open_tabs: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct QuickOpenCandidate {
     pub(crate) rel_path: String,
@@ -194,6 +208,8 @@ pub(crate) enum DetachedAction {
 
     // Explorer Tree
     ExplorerFilterChanged(String),
+    ExplorerScrolled(iced::widget::scrollable::Viewport),
+    SearchResultsScrolled(iced::widget::scrollable::Viewport),
     ToggleExplorerShowIgnored,
     ToggleExplorerDir(String),
     RefreshExplorer,
@@ -421,6 +437,9 @@ pub(crate) struct StudioTab {
     pub(crate) undo_stack: VecDeque<EditorSnapshot>,
     pub(crate) redo_stack: Vec<EditorSnapshot>,
     pub(crate) last_typing_snapshot_at: Option<Instant>,
+    /// Set by edits: gutter Git marks are recomputed (O(lines²) LCS) once typing pauses instead of
+    /// on every keystroke.
+    pub(crate) git_marks_pending_since: Option<Instant>,
     pub(crate) dirty: bool,
     pub(crate) loading_file: bool,
     pub(crate) file_load_req_id: u64,
@@ -485,6 +504,7 @@ impl StudioTab {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             last_typing_snapshot_at: None,
+            git_marks_pending_since: None,
             dirty: false,
             loading_file: false,
             file_load_req_id: 0,
@@ -619,7 +639,24 @@ impl StudioTab {
         if let (Some(disk_text), Some(cur_full)) = (&self.raw_text, self.active_full_text()) {
             self.dirty = cur_full != *disk_text;
         }
-        self.refresh_git_line_marks();
+        if self.dirty {
+            // Defer the expensive line diff until the user pauses typing (see `flush_git_marks`).
+            self.git_marks_pending_since = Some(Instant::now());
+        } else {
+            self.refresh_git_line_marks();
+        }
+    }
+
+    /// Recomputes deferred gutter Git marks once typing has been idle for a short while.
+    /// Returns `true` when marks were refreshed.
+    pub(crate) fn flush_git_marks_if_idle(&mut self) -> bool {
+        match self.git_marks_pending_since {
+            Some(t) if t.elapsed() >= Duration::from_millis(350) => {
+                self.refresh_git_line_marks();
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn indent_unit_str(&self) -> String {
@@ -631,6 +668,7 @@ impl StudioTab {
     }
 
     pub(crate) fn refresh_git_line_marks(&mut self) {
+        self.git_marks_pending_since = None;
         let marks = if self.dirty {
             if let (Some(base), Some(cur)) = (&self.raw_text, self.active_full_text()) {
                 compute_line_git_marks_vs_base(base, &cur)
@@ -940,6 +978,22 @@ pub(crate) struct DetachedViewerState {
     pub(crate) explorer_loading: bool,
     pub(crate) explorer_request_id: u64,
     pub(crate) explorer_filter: String,
+    /// Explorer tree scroll position / viewport height, used to build only visible rows.
+    pub(crate) explorer_scroll_y: f32,
+    /// Memoized Quick Open results: they were recomputed (fuzzy match over every workspace file,
+    /// or full-text symbol extraction) on every frame while the palette was open.
+    pub(crate) quick_open_cache: std::cell::RefCell<Option<(QuickOpenKey, Vec<QuickOpenCandidate>)>>,
+    pub(crate) quick_open_sym_cache: std::cell::RefCell<Option<QuickOpenSymCache>>,
+    /// Search results scroll position / viewport height (virtualized result list).
+    pub(crate) search_scroll_y: f32,
+    pub(crate) search_viewport_h: f32,
+    pub(crate) explorer_viewport_h: f32,
+    /// Bumped whenever the explorer file set changes (cache key for filter results).
+    pub(crate) explorer_rev: u64,
+    /// `(query, explorer_rev, show_ignored)` → sorted filter matches; computed once per change
+    /// instead of lower-casing every workspace path on every frame.
+    pub(crate) explorer_filter_cache:
+        std::cell::RefCell<Option<ExplorerFilterCache>>,
     pub(crate) explorer_filter_id: text_input::Id,
     pub(crate) explorer_expanded_dirs: HashSet<String>,
     pub(crate) explorer_menu: Option<StudioExplorerMenu>,
@@ -1041,6 +1095,14 @@ impl DetachedViewerState {
             explorer_loading: false,
             explorer_request_id: 0,
             explorer_filter: String::new(),
+            explorer_scroll_y: 0.0,
+            quick_open_cache: std::cell::RefCell::new(None),
+            quick_open_sym_cache: std::cell::RefCell::new(None),
+            search_scroll_y: 0.0,
+            search_viewport_h: 900.0,
+            explorer_viewport_h: 900.0,
+            explorer_rev: 0,
+            explorer_filter_cache: std::cell::RefCell::new(None),
             explorer_filter_id: text_input::Id::unique(),
             explorer_expanded_dirs: HashSet::new(),
             explorer_menu: None,
@@ -1150,6 +1212,7 @@ impl DetachedViewerState {
     }
 
     pub(crate) fn rebuild_explorer_tree(&mut self) {
+        self.explorer_rev = self.explorer_rev.wrapping_add(1);
         self.explorer_tree = ExplorerDirNode::build(
             &self.explorer_files,
             &self.explorer_ignored_files,
@@ -1575,6 +1638,11 @@ impl DetachedViewerState {
         state
     }
 
+    /// True while any tab has deferred gutter Git marks waiting for an idle moment.
+    pub(crate) fn has_pending_git_marks(&self) -> bool {
+        self.tabs.iter().any(|t| t.git_marks_pending_since.is_some())
+    }
+
     pub(crate) fn needs_blink_timer(&self) -> bool {
         self.active_tab().is_some_and(|t| {
             t.mode == DetachedViewMode::ImageDiff
@@ -1693,7 +1761,25 @@ impl DetachedViewerState {
         self.explorer_dirty_dirs = dirty_dirs;
     }
 
+    /// Cached; the symbol cache is dropped whenever Quick Open is (re)opened, and the document
+    /// cannot change while Quick Open has focus.
     pub(crate) fn quick_open_symbols(&self, limit: usize) -> Vec<(DocumentSymbol, Vec<usize>)> {
+        let key = (
+            self.quick_open_query.clone(),
+            limit,
+            self.active_tab().map(|t| t.id),
+        );
+        if let Some((k, v)) = self.quick_open_sym_cache.borrow().as_ref()
+            && *k == key
+        {
+            return v.clone();
+        }
+        let out = self.compute_quick_open_symbols(limit);
+        *self.quick_open_sym_cache.borrow_mut() = Some((key, out.clone()));
+        out
+    }
+
+    fn compute_quick_open_symbols(&self, limit: usize) -> Vec<(DocumentSymbol, Vec<usize>)> {
         let q_raw = self.quick_open_query.trim();
         let Some(sym_q) = q_raw.strip_prefix('@') else {
             return Vec::new();
@@ -1728,6 +1814,24 @@ impl DetachedViewerState {
     }
 
     pub(crate) fn quick_open_candidates(&self, limit: usize) -> Vec<QuickOpenCandidate> {
+        let key = QuickOpenKey {
+            query: self.quick_open_query.clone(),
+            limit,
+            explorer_rev: self.explorer_rev,
+            show_ignored: self.explorer_show_ignored,
+            open_tabs: self.tabs.iter().filter_map(|t| t.rel_path.clone()).collect(),
+        };
+        if let Some((k, v)) = self.quick_open_cache.borrow().as_ref()
+            && *k == key
+        {
+            return v.clone();
+        }
+        let out = self.compute_quick_open_candidates(limit);
+        *self.quick_open_cache.borrow_mut() = Some((key, out.clone()));
+        out
+    }
+
+    fn compute_quick_open_candidates(&self, limit: usize) -> Vec<QuickOpenCandidate> {
         let q = self.quick_open_query.trim();
         if q.starts_with(':') || q.starts_with('@') {
             return Vec::new();

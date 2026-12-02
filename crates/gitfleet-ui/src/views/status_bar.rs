@@ -308,6 +308,50 @@ impl GitFleetApp {
             );
         }
 
+        // Live push / fetch / pull progress (from `git … --progress`)
+        if let Some(rp) = &self.remote_progress {
+            let fg = p.accent_fg;
+            let pct = rp
+                .percent
+                .map(|v| format!(" {v:>3}%"))
+                .unwrap_or_default();
+            let pill_label = format!(
+                "{} {} · {}{pct}",
+                rp.kind.verb(),
+                truncate_chars(&rp.repo_name, 16),
+                rp.stage
+            );
+            let icon: Element<'_, Message> = match rp.kind {
+                gitfleet_git::RemoteOpKind::Push => icons::push(11.0, fg).into(),
+                _ => icons::cloud_download(11.0, fg).into(),
+            };
+            let tip_text = if rp.detail.is_empty() {
+                format!("{} · {}s elapsed", rp.stage, rp.elapsed_secs)
+            } else {
+                format!("{} · {} · {}s elapsed", rp.stage, rp.detail, rp.elapsed_secs)
+            };
+            right = right.push(tip(
+                button(
+                    row![
+                        icon,
+                        text(pill_label)
+                            .size(type_scale::BADGE)
+                            .font(theme::CODE_FONT)
+                            .color(fg)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 8])
+                .style(theme::filter_pill_btn(p, true))
+                .on_press(Message::ToggleDrawer(DrawerTab::CommandLog)),
+                tip_text,
+                tooltip::Position::Top,
+                p,
+            ));
+        }
+
         // Active background/modal Git clone indicator (isolated from `busy_label` so watcher refreshes never flicker it)
         if let Some(active) = &self.active_clone {
             let is_cancelling = active.snapshot.is_cancelled;
@@ -518,7 +562,7 @@ impl GitFleetApp {
             .unwrap_or_else(|| self.default_terminal_profile_id());
 
         let log_active = self.drawer_tab == Some(DrawerTab::CommandLog);
-        let log_count = self.service.command_log.list().len();
+        let log_count = self.service.command_log.len();
         let log_color = if log_active {
             p.accent_fg
         } else {

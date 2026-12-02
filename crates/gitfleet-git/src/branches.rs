@@ -144,6 +144,59 @@ impl GitService {
         self.create_branch_from(repo_path, branch, None, true).await
     }
 
+    /// True when HEAD points at a branch that has no commit yet (freshly `git init`-ed repo or a
+    /// clone of an empty remote).
+    pub async fn is_unborn_head(&self, repo_path: &Path) -> bool {
+        let head = runner::run_git(repo_path, &["rev-parse", "--verify", "-q", "HEAD"], None, None, false)
+            .await;
+        if !matches!(head, Ok(ref o) if o.exit_code != 0) {
+            return false;
+        }
+        matches!(
+            runner::run_git(repo_path, &["symbolic-ref", "-q", "HEAD"], None, None, false).await,
+            Ok(o) if o.exit_code == 0
+        )
+    }
+
+    /// Points the unborn HEAD at `refs/heads/<branch>` (what `git switch --orphan` / `git checkout -b`
+    /// do in an empty repository). The branch materialises with the first commit.
+    pub async fn set_unborn_branch(&self, repo_path: &Path, branch: &str) -> AppResult<String> {
+        let branch = branch.trim();
+        runner::run_git_ok(
+            repo_path,
+            &["check-ref-format", "--branch", branch],
+            None,
+            None,
+            false,
+        )
+        .await
+        .map_err(|_| AppError::Git(format!("'{branch}' is not a valid branch name.")))?;
+        let full = format!("refs/heads/{branch}");
+        runner::run_git_ok(
+            repo_path,
+            &["symbolic-ref", "HEAD", &full],
+            Some(&self.command_log),
+            Some(&self.events),
+            true,
+        )
+        .await?;
+        Ok(format!(
+            "Repository has no commits yet — HEAD now points to '{branch}'. The branch is created by the first commit."
+        ))
+    }
+
+    /// Creates an empty root commit so the current (unborn) branch really exists and can be pushed.
+    pub async fn create_initial_commit(&self, repo_path: &Path, message: &str) -> AppResult<String> {
+        runner::run_git_ok(
+            repo_path,
+            &["commit", "--allow-empty", "-m", message],
+            Some(&self.command_log),
+            Some(&self.events),
+            true,
+        )
+        .await
+    }
+
     pub async fn create_branch_from(
         &self,
         repo_path: &Path,
@@ -151,6 +204,11 @@ impl GitService {
         base_ref: Option<&str>,
         checkout: bool,
     ) -> AppResult<String> {
+        // Empty repository: there is no commit to branch from, so `git branch x` / `checkout -b x
+        // <base>` fail with "not a valid object name". Rename the unborn branch instead.
+        if self.is_unborn_head(repo_path).await {
+            return self.set_unborn_branch(repo_path, branch).await;
+        }
         let mut args: Vec<&str> = if checkout {
             vec!["checkout", "-b", branch]
         } else {
@@ -437,6 +495,41 @@ mod tests {
         assert_eq!(parse_upstream_track("ahead 4"), (4, 0, false));
         assert_eq!(parse_upstream_track("ahead 2, behind 12"), (2, 12, false));
         assert_eq!(parse_upstream_track("gone"), (0, 0, true));
+    }
+
+    #[tokio::test]
+    async fn creating_branch_in_empty_repo_renames_unborn_head() {
+        let dir = std::env::temp_dir().join(format!("gitfleet_unborn_branch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let svc = GitService::new(EventBus::new(16), Arc::new(CommandLogStore::new()));
+        runner::run_git_ok(&dir, &["init", "-b", "main"], None, None, false)
+            .await
+            .unwrap();
+        assert!(svc.is_unborn_head(&dir).await);
+
+        // `git branch dev` / `git checkout -b dev main` would fail here; both paths must succeed.
+        svc.create_branch_from(&dir, "develop", None, false).await.unwrap();
+        svc.create_branch_from(&dir, "feature/x", Some("main"), true)
+            .await
+            .unwrap();
+        let head = runner::run_git_ok(&dir, &["symbolic-ref", "HEAD"], None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(head.trim(), "refs/heads/feature/x");
+        assert!(svc.create_branch_from(&dir, "bad..name", None, true).await.is_err());
+
+        runner::run_git_ok(&dir, &["config", "user.email", "t@example.com"], None, None, false)
+            .await
+            .unwrap();
+        runner::run_git_ok(&dir, &["config", "user.name", "T"], None, None, false)
+            .await
+            .unwrap();
+        svc.create_initial_commit(&dir, "Initial commit").await.unwrap();
+        assert!(!svc.is_unborn_head(&dir).await);
+        // Normal branching works afterwards.
+        svc.create_branch_from(&dir, "after", None, false).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

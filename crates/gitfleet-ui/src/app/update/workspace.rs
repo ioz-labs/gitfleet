@@ -672,7 +672,10 @@ impl GitFleetApp {
                 }
             }
             Message::SelectRepo(id) => {
-                self.selected_repo = Some(id);
+                // Explicitly (re)opening a repository always re-checks it, even if a previous
+                // "became invalid" prompt for it was cancelled.
+                self.invalid_repo_dismissed.remove(&id);
+                self.selected_repo = Some(id.clone());
                 self.active_submodule = None;
                 self.graph_file_filter = None;
                 self.blame_lines.clear();
@@ -681,6 +684,9 @@ impl GitFleetApp {
                 self.blame_error = None;
                 self.clear_active_repo_view_state();
                 self.persist_ui_prefs();
+                if self.detect_invalid_repo(&id) {
+                    return Task::none();
+                }
                 if let Some(repo) = self.current_repo() {
                     if self.service.settings().watch_filesystem {
                         self.service.scheduler.watch_repo(&repo.path);
@@ -959,24 +965,42 @@ impl GitFleetApp {
                     if let Some(next) = next_id {
                         return self.update(Message::SelectRepo(next));
                     } else {
-                        self.selected_repo = None;
-                        self.branches.clear();
-                        self.commits.clear();
-                        self.commit_files.clear();
-                        self.all_repo_files.clear();
-                        self.clear_ignored_repo_cache();
-                        self.diff_title = "No repository selected".into();
-                        self.clear_diff_parsed_and_cache();
-                        self.doc_loading = false;
-                        self.open_doc_loaded_target = None;
-                        self.open_doc_raw_text = None;
-                        self.preview_hydrated = false;
-                        self.editor_hydrated = false;
-                        self.preview_state = preview::PreviewState::Empty;
-                        self.editor_content = text_editor::Content::new();
-                        self.blame_scroll.reset_offsets();
-                        self.persist_ui_prefs();
+                        self.clear_repo_selection();
                     }
+                }
+                Task::none()
+            }
+            Message::InvalidRepoRemove => {
+                let Some(prompt) = self.invalid_repo_prompt.take() else {
+                    return Task::none();
+                };
+                self.invalid_repo_dismissed.remove(&prompt.repo_id);
+                self.update(Message::RemoveRepo(prompt.repo_id))
+            }
+            Message::InvalidRepoClose => {
+                let Some(prompt) = self.invalid_repo_prompt.take() else {
+                    return Task::none();
+                };
+                self.invalid_repo_dismissed.insert(prompt.repo_id.clone());
+                if self.selected_repo.as_ref() == Some(&prompt.repo_id) {
+                    self.clear_repo_selection();
+                }
+                self.toast_is_error = false;
+                self.toast_message = format!(
+                    "Closed '{}' — it stays in the workspace as missing until its folder is back",
+                    prompt.name
+                );
+                Task::none()
+            }
+            Message::InvalidRepoLocate => {
+                let Some(prompt) = self.invalid_repo_prompt.take() else {
+                    return Task::none();
+                };
+                self.update(Message::LocateRepo(prompt.repo_id))
+            }
+            Message::InvalidRepoCancel => {
+                if let Some(prompt) = self.invalid_repo_prompt.take() {
+                    self.invalid_repo_dismissed.insert(prompt.repo_id);
                 }
                 Task::none()
             }
@@ -1431,6 +1455,14 @@ impl GitFleetApp {
                         Task::none()
                     }
                 }
+            }
+            Message::WorkspaceLockRetryTick => {
+                if self.service.workspace.try_reclaim_if_free() {
+                    self.toast_is_error = false;
+                    self.toast_message =
+                        "Other GitFleet window closed — this window now owns the workspace".into();
+                }
+                Task::none()
             }
             Message::TakeWorkspaceOwnership => {
                 let own = self.service.workspace.take_ownership();

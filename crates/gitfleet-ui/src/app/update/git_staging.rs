@@ -79,7 +79,9 @@ impl GitFleetApp {
                 Task::batch(tasks)
             }
             Message::StatusLoaded(id, res) => {
-                self.busy_label = None;
+                if self.busy_label.as_deref() == Some("Refreshing…") {
+                    self.busy_label = None;
+                }
                 match res {
                     Ok(summary) => {
                         let has_staged = summary.staged_count > 0;
@@ -137,7 +139,10 @@ impl GitFleetApp {
                         }
                     }
                     Err(e) => {
-                        self.record_background_error("Repository Status Error", e, true);
+                        // Folder deleted / renamed outside GitFleet: prompt instead of a raw error.
+                        if !self.detect_invalid_repo(&id) {
+                            self.record_background_error("Repository Status Error", e, true);
+                        }
                     }
                 }
                 Task::none()

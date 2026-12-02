@@ -2,11 +2,72 @@ use crate::app::{BottomViewMode, DrawerTab, GitFleetApp, HostLayoutMode, Message
 use crate::views::detached_viewer::DetachedAction;
 use crate::views::image_diff::ImageDiffMode;
 use iced::keyboard::{self, Key, Modifiers};
+use gitfleet_app::AppService;
+use gitfleet_core::SessionId;
 use iced::{Point, Subscription, event, mouse, time, window};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+/// Polls the scheduler off the UI thread and only emits `BackgroundTick` when there is real work
+/// (debounced watcher changes or a due scheduled fetch). In iced every message rebuilds the view of
+/// *every* window (host + all Studio windows), so an unconditional 250 ms timer kept the whole UI
+/// re-rendering 4x/s forever, even when idle.
+fn background_poll(svc: Arc<AppService>) -> Subscription<Message> {
+    let stream = iced::futures::stream::unfold(svc, |svc| async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if svc.scheduler.has_pending_work() {
+                return Some((Message::BackgroundTick, svc));
+            }
+        }
+    });
+    Subscription::run_with_id("gitfleet-background-poll", stream)
+}
+
+/// Polls the push / fetch / pull progress hub (a cheap atomic) and emits `RemoteProgressTick` only
+/// when Git reported something new, so idle frames stay free.
+fn remote_progress_poll() -> Subscription<Message> {
+    let stream = iced::futures::stream::unfold(u64::MAX, |mut last| async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let v = gitfleet_git::remote_progress_version();
+            if v != last {
+                last = v;
+                return Some((Message::RemoteProgressTick, last));
+            }
+        }
+    });
+    Subscription::run_with_id("gitfleet-remote-progress-poll", stream)
+}
+
+/// Polls the visible terminal panes' dirty sequence numbers at ~30 Hz and only emits
+/// `TerminalTick` when a pane actually produced output (instead of 30 UI rebuilds/s while idle).
+fn terminal_poll(svc: Arc<AppService>, sessions: Vec<SessionId>) -> Subscription<Message> {
+    let id = ("gitfleet-terminal-poll", sessions.clone());
+    let last = vec![u64::MAX; sessions.len()];
+    let stream = iced::futures::stream::unfold(
+        (svc, sessions, last),
+        |(svc, sessions, mut last)| async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(33)).await;
+                let mut changed = false;
+                for (i, sid) in sessions.iter().enumerate() {
+                    let seq = svc.terminal.dirty_seq(sid);
+                    if last[i] != seq {
+                        last[i] = seq;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    return Some((Message::TerminalTick, (svc, sessions, last)));
+                }
+            }
+        },
+    );
+    Subscription::run_with_id(id, stream)
+}
 
 static STREAM_CURSOR_EVENTS: AtomicBool = AtomicBool::new(false);
 static PALETTE_NAV_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -19,6 +80,14 @@ fn record_cursor_pos(id: window::Id, pos: Point) {
     let map = LAST_CURSOR_POS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = map.lock() {
         guard.insert(id, pos);
+    }
+}
+
+pub(crate) fn forget_window_cursor(id: window::Id) {
+    if let Some(map) = LAST_CURSOR_POS.get()
+        && let Ok(mut guard) = map.lock()
+    {
+        guard.remove(&id);
     }
 }
 
@@ -81,16 +150,41 @@ impl GitFleetApp {
         );
 
         let close_sub = window::close_events().map(Message::WindowClosed);
-        let tick_sub = time::every(Duration::from_millis(250)).map(|_| Message::BackgroundTick);
+        let tick_sub = background_poll(self.service.clone());
+        let remote_sub = remote_progress_poll();
         let terminal_capture_keys = self.drawer_tab == Some(DrawerTab::Terminal)
             && self.terminal_focused
             && !self.has_modal_or_menu_open()
             && !self.terminal_tabs.is_empty();
 
-        let mut subs = vec![close_sub, tick_sub];
+        let mut subs = vec![close_sub, tick_sub, remote_sub];
 
-        if self.drawer_tab == Some(DrawerTab::Terminal) && !self.terminal_tabs.is_empty() {
-            subs.push(time::every(Duration::from_millis(33)).map(|_| Message::TerminalTick));
+        if self.drawer_tab == Some(DrawerTab::Terminal)
+            && let Some(tab) = self.terminal_tabs.get(self.active_terminal_tab)
+        {
+            let sessions: Vec<SessionId> =
+                tab.panes.iter().map(|p| p.session_id.clone()).collect();
+            subs.push(terminal_poll(self.service.clone(), sessions));
+        }
+
+        if !self.service.workspace.ownership().is_owner {
+            subs.push(
+                time::every(Duration::from_secs(5)).map(|_| Message::WorkspaceLockRetryTick),
+            );
+        }
+
+        if self.detached_viewers.values().any(|v| v.has_pending_git_marks()) {
+            subs.push(
+                time::every(Duration::from_millis(200)).map(|_| Message::StudioGitMarksTick),
+            );
+        }
+
+        let studio_has_unsaved = self.detached_viewers.values().any(|v| {
+            v.active_tab()
+                .is_some_and(|t| t.dirty && !t.disk_conflict && t.file_path.is_some())
+        });
+        if studio_has_unsaved {
+            subs.push(time::every(Duration::from_secs(2)).map(|_| Message::StudioDiskSyncTick));
         }
 
         let host_needs_blink = self.bottom_mode == BottomViewMode::ImageDiff

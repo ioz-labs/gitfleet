@@ -74,6 +74,9 @@ pub(crate) struct NumberedEditorConfig {
     pub(crate) show_indent_guides: bool,
     pub(crate) indent_step: usize,
     pub(crate) match_brackets: bool,
+    /// Find-bar active match `(line, char_start, char_end)`, painted as a quad behind the text in
+    /// unwrapped mode so moving between matches never invalidates syntax highlighting.
+    pub(crate) active_match: Option<(usize, usize, usize)>,
 }
 
 impl NumberedEditorConfig {
@@ -88,7 +91,13 @@ impl NumberedEditorConfig {
             show_indent_guides: true,
             indent_step: 4,
             match_brackets: true,
+            active_match: None,
         }
+    }
+
+    pub(crate) fn with_active_match(mut self, m: Option<(usize, usize, usize)>) -> Self {
+        self.active_match = m;
+        self
     }
 
     pub(crate) fn with_indent_step(mut self, step: usize) -> Self {
@@ -107,6 +116,7 @@ impl NumberedEditorConfig {
             show_indent_guides: true,
             indent_step: 4,
             match_brackets: true,
+            active_match: None,
         }
     }
 
@@ -121,6 +131,7 @@ impl NumberedEditorConfig {
             show_indent_guides: false,
             indent_step: 4,
             match_brackets: false,
+            active_match: None,
         }
     }
 
@@ -756,6 +767,10 @@ struct GutterLayoutState {
     /// Prefix sums of visual rows (`len == line_count + 1`).
     /// Logical line `i` starts at visual row `prefix_rows[i]`.
     prefix_rows: Vec<u32>,
+    /// Wrapped row count per long-line content hash, keyed by the layout params in `wrap_rows_key`,
+    /// so an edit only re-shapes the lines that actually changed (not every long line).
+    wrap_rows_cache: HashMap<u64, u32>,
+    wrap_rows_key: Option<(u32, u32, u32)>,
     /// O(1) document signature & cached max visual columns for unwrapped horizontal sizing.
     cols_doc_sig: Option<u64>,
     cols_cursor_sig: Option<u64>,
@@ -824,6 +839,13 @@ impl GutterLayoutState {
             return;
         }
 
+        let layout_key = (key.0, key.1, key.2);
+        if self.wrap_rows_key != Some(layout_key) || self.wrap_rows_cache.len() > line_count * 4 + 1024
+        {
+            self.wrap_rows_cache.clear();
+            self.wrap_rows_key = Some(layout_key);
+        }
+
         self.prefix_rows.clear();
         self.prefix_rows.reserve(line_count + 1);
         self.prefix_rows.push(0);
@@ -838,6 +860,11 @@ impl GutterLayoutState {
                     && (line.len() as f32 * fast_char_upper_bound) < inner_w)
             {
                 1
+            } else if let Some(&cached) = self
+                .wrap_rows_cache
+                .get(&hash_str_into(0xcbf29ce484222325, &line))
+            {
+                cached
             } else {
                 let para =
                     <Renderer as adv_text::Renderer>::Paragraph::with_text(adv_text::Text {
@@ -851,7 +878,10 @@ impl GutterLayoutState {
                         shaping: text::Shaping::Advanced,
                         wrapping: text::Wrapping::WordOrGlyph,
                     });
-                ((para.min_bounds().height / line_h).round() as u32).max(1)
+                let rows = ((para.min_bounds().height / line_h).round() as u32).max(1);
+                self.wrap_rows_cache
+                    .insert(hash_str_into(0xcbf29ce484222325, &line), rows);
+                rows
             };
             acc = acc.saturating_add(rows);
             self.prefix_rows.push(acc);
@@ -1281,6 +1311,43 @@ impl<'a, M> Widget<M, Theme, Renderer> for NumberedEditorCanvas<'a, M> {
                                 }
                             }
                         }
+                    }
+                }
+
+                if !self.config.word_wrap
+                    && let Some((m_line, m_start, m_end)) = self.config.active_match
+                    && m_end > m_start
+                    && let Some(line_cow) = self.content.line(m_line)
+                {
+                    let char_w = mono_char_width(self.config.font_size, self.config.line_height);
+                    let code_origin_x = child_bounds.x + self.config.padding.left;
+                    let va = visual_col_at_char(&line_cow, m_start);
+                    let vb = visual_col_at_char(&line_cow, m_end);
+                    let mrect = Rectangle {
+                        x: code_origin_x + va as f32 * char_w - 1.0,
+                        y: bounds.y + self.config.padding.top + m_line as f32 * line_h + 1.0,
+                        width: (vb.saturating_sub(va)) as f32 * char_w + 2.0,
+                        height: (line_h - 2.0).max(4.0),
+                    };
+                    if mrect.intersection(&code_clip).is_some() {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: mrect,
+                                border: Border {
+                                    color: Color {
+                                        a: 0.95,
+                                        ..self.p.warning_fg
+                                    },
+                                    width: 1.5,
+                                    radius: 2.0.into(),
+                                },
+                                shadow: Shadow::default(),
+                            },
+                            Background::Color(Color {
+                                a: 0.35,
+                                ..self.p.warning_fg
+                            }),
+                        );
                     }
                 }
 

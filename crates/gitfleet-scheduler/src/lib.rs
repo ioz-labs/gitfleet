@@ -1,8 +1,8 @@
 use gitfleet_core::{AppEvent, EventBus};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -21,14 +21,54 @@ impl Default for ScheduledFetchConfig {
     }
 }
 
+/// A burst of filesystem events is reported only once it has been quiet for this long...
+const WATCH_QUIET_PERIOD: Duration = Duration::from_millis(400);
+/// ...or once it has been pending this long (continuous writes such as a long build still refresh).
+const WATCH_MAX_DELAY: Duration = Duration::from_millis(2500);
+
+#[derive(Debug, Default)]
+struct DirtyState {
+    fs: bool,
+    refs: bool,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl DirtyState {
+    fn mark(&mut self, refs: bool) {
+        let now = Instant::now();
+        self.fs = true;
+        self.refs |= refs;
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+    }
+
+    fn is_ready(&self) -> bool {
+        if !self.fs && !self.refs {
+            return false;
+        }
+        let quiet = self.last.is_none_or(|t| t.elapsed() >= WATCH_QUIET_PERIOD);
+        let overdue = self.first.is_some_and(|t| t.elapsed() >= WATCH_MAX_DELAY);
+        quiet || overdue
+    }
+}
+
+/// Changes reported by the repository watcher since the last [`SchedulerService::take_watch_changes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchChanges {
+    /// Any relevant working-tree or `.git/index` change (status must be reloaded).
+    pub fs: bool,
+    /// Refs / HEAD / logs / stash metadata changed (graph, branches, tags... must be reloaded).
+    pub refs: bool,
+}
+
 /// Manages periodic remote fetch and live repository filesystem watching (`notify`).
 pub struct SchedulerService {
     config: RwLock<ScheduledFetchConfig>,
     last_fetch: Mutex<Instant>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     watched_path: Mutex<Option<PathBuf>>,
-    fs_dirty: Arc<AtomicBool>,
-    git_refs_dirty: Arc<AtomicBool>,
+    dirty: Arc<Mutex<DirtyState>>,
     events: EventBus,
 }
 
@@ -39,8 +79,7 @@ impl SchedulerService {
             last_fetch: Mutex::new(Instant::now()),
             watcher: Mutex::new(None),
             watched_path: Mutex::new(None),
-            fs_dirty: Arc::new(AtomicBool::new(false)),
-            git_refs_dirty: Arc::new(AtomicBool::new(false)),
+            dirty: Arc::new(Mutex::new(DirtyState::default())),
             events,
         }
     }
@@ -67,21 +106,41 @@ impl SchedulerService {
             *wp = Some(repo_path.to_path_buf());
         }
 
-        let dirty = self.fs_dirty.clone();
-        let refs_dirty = self.git_refs_dirty.clone();
+        if let Ok(mut d) = self.dirty.lock() {
+            *d = DirtyState::default();
+        }
+        let dirty = self.dirty.clone();
+        let root = repo_path.to_path_buf();
+        let ignores = Arc::new(RwLock::new(build_root_ignore(&root)));
         let watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-            if let Ok(ev) = res {
-                let is_lock_noise = ev.paths.iter().all(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|s| s.ends_with(".lock"))
-                });
-                if !is_lock_noise && !ev.kind.is_access() {
-                    if ev.paths.iter().any(|p| is_git_ref_or_meta_path(p)) {
-                        refs_dirty.store(true, Ordering::Relaxed);
+            let Ok(ev) = res else {
+                return;
+            };
+            if ev.kind.is_access() {
+                return;
+            }
+            // Rebuild the ignore matcher when the root `.gitignore` / `info/exclude` changes.
+            if ev.paths.iter().any(|p| is_root_ignore_file(&root, p))
+                && let Ok(mut g) = ignores.write()
+            {
+                *g = build_root_ignore(&root);
+            }
+            let mut relevant = false;
+            let mut refs = false;
+            if let Ok(gi) = ignores.read() {
+                for p in &ev.paths {
+                    match classify_watch_path(&root, p, &gi) {
+                        WatchPathKind::Noise => {}
+                        WatchPathKind::Worktree => relevant = true,
+                        WatchPathKind::GitRefs => {
+                            relevant = true;
+                            refs = true;
+                        }
                     }
-                    dirty.store(true, Ordering::Relaxed);
                 }
+            }
+            if relevant && let Ok(mut d) = dirty.lock() {
+                d.mark(refs);
             }
         });
 
@@ -100,31 +159,57 @@ impl SchedulerService {
         if let Ok(mut wp) = self.watched_path.lock() {
             *wp = None;
         }
+        if let Ok(mut d) = self.dirty.lock() {
+            *d = DirtyState::default();
+        }
     }
 
-    /// Returns true once if any external file modification occurred since the last check.
-    pub fn take_fs_dirty(&self) -> bool {
-        self.fs_dirty.swap(false, Ordering::Relaxed)
+    /// True when a debounced batch of watcher changes is ready to be consumed.
+    pub fn has_watch_changes_ready(&self) -> bool {
+        self.dirty.lock().is_ok_and(|d| d.is_ready())
     }
 
-    /// Returns true once if any `.git` ref/HEAD/log/stash metadata changed since the last check.
-    pub fn take_git_refs_dirty(&self) -> bool {
-        self.git_refs_dirty.swap(false, Ordering::Relaxed)
+    /// Returns (and clears) the debounced watcher changes once a burst of filesystem events has
+    /// settled; returns `None` while events are still arriving (or nothing changed).
+    pub fn take_watch_changes(&self) -> Option<WatchChanges> {
+        let mut d = self.dirty.lock().ok()?;
+        if !d.is_ready() {
+            return None;
+        }
+        let out = WatchChanges {
+            fs: d.fs || d.refs,
+            refs: d.refs,
+        };
+        *d = DirtyState::default();
+        Some(out)
     }
 
-    /// Returns true when scheduled background fetch is enabled and interval has elapsed.
-    pub fn take_scheduled_fetch_due(&self) -> bool {
+    /// True when scheduled background fetch is enabled and its interval has elapsed (no reset).
+    pub fn scheduled_fetch_due(&self) -> bool {
         let cfg = self.config();
         if !cfg.enabled || cfg.interval_secs < 15 {
             return false;
         }
-        if let Ok(mut last) = self.last_fetch.lock()
-            && last.elapsed() >= Duration::from_secs(cfg.interval_secs)
-        {
-            *last = Instant::now();
-            return true;
+        self.last_fetch
+            .lock()
+            .is_ok_and(|last| last.elapsed() >= Duration::from_secs(cfg.interval_secs))
+    }
+
+    /// Returns true when scheduled background fetch is enabled and interval has elapsed.
+    pub fn take_scheduled_fetch_due(&self) -> bool {
+        if !self.scheduled_fetch_due() {
+            return false;
         }
-        false
+        if let Ok(mut last) = self.last_fetch.lock() {
+            *last = Instant::now();
+        }
+        true
+    }
+
+    /// True when the UI has background work to pick up (debounced watcher changes or a due
+    /// scheduled fetch). Cheap enough to poll from a subscription without waking the UI.
+    pub fn has_pending_work(&self) -> bool {
+        self.has_watch_changes_ready() || self.scheduled_fetch_due()
     }
 
     pub fn trigger_remote_refresh_now(&self) {
@@ -135,6 +220,63 @@ impl SchedulerService {
             running: true,
             updated_repos: 0,
         });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchPathKind {
+    /// Lock files, object database writes, gitignored build output... never affects status.
+    Noise,
+    /// Working-tree file or `.git/index` change: status must be reloaded.
+    Worktree,
+    /// Ref / HEAD / logs metadata change: graph & branch lists must be reloaded too.
+    GitRefs,
+}
+
+fn build_root_ignore(root: &Path) -> Gitignore {
+    let mut b = GitignoreBuilder::new(root);
+    let _ = b.add(root.join(".gitignore"));
+    let _ = b.add(root.join(".git").join("info").join("exclude"));
+    b.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+fn is_root_ignore_file(root: &Path, p: &Path) -> bool {
+    p == root.join(".gitignore") || p == root.join(".git").join("info").join("exclude")
+}
+
+fn classify_watch_path(root: &Path, p: &Path, ignores: &Gitignore) -> WatchPathKind {
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.ends_with(".lock") || name.ends_with('~') || name.starts_with(".#") {
+        return WatchPathKind::Noise;
+    }
+    let Ok(rel) = p.strip_prefix(root) else {
+        return WatchPathKind::Worktree;
+    };
+    let mut comps = rel.components().filter_map(|c| c.as_os_str().to_str());
+    match comps.next() {
+        None => WatchPathKind::Worktree,
+        Some(".git") => {
+            if is_git_ref_or_meta_path(p) {
+                return WatchPathKind::GitRefs;
+            }
+            // `.git/index` changes when the user stages/unstages from another tool; everything
+            // else under `.git/` (objects, lfs cache, fsmonitor, gc logs, hooks...) is noise.
+            if comps.next() == Some("index") && comps.next().is_none() {
+                WatchPathKind::Worktree
+            } else {
+                WatchPathKind::Noise
+            }
+        }
+        Some(_) => {
+            if ignores
+                .matched_path_or_any_parents(rel, p.is_dir())
+                .is_ignore()
+            {
+                WatchPathKind::Noise
+            } else {
+                WatchPathKind::Worktree
+            }
+        }
     }
 }
 
@@ -188,5 +330,38 @@ mod tests {
         assert!(!is_git_ref_or_meta_path(Path::new("repo/.git/index")));
         assert!(!is_git_ref_or_meta_path(Path::new("repo/src/main.rs")));
         assert!(!is_git_ref_or_meta_path(Path::new("repo/refs/heads/main")));
+    }
+
+    #[test]
+    fn classifies_watch_noise_and_gitignored_output() {
+        let dir = std::env::temp_dir().join(format!("gitfleet_watch_cls_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "target/\n*.log\n").unwrap();
+        let gi = build_root_ignore(&dir);
+
+        let k = |rel: &str| classify_watch_path(&dir, &dir.join(rel), &gi);
+        assert_eq!(k("src/main.rs"), WatchPathKind::Worktree);
+        assert_eq!(k(".git/index"), WatchPathKind::Worktree);
+        assert_eq!(k(".git/index.lock"), WatchPathKind::Noise);
+        assert_eq!(k(".git/objects/ab/cdef"), WatchPathKind::Noise);
+        assert_eq!(k(".git/refs/heads/main"), WatchPathKind::GitRefs);
+        assert_eq!(k("target/debug/app.exe"), WatchPathKind::Noise);
+        assert_eq!(k("build.log"), WatchPathKind::Noise);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debounces_bursts_until_quiet() {
+        let mut d = DirtyState::default();
+        assert!(!d.is_ready());
+        d.mark(false);
+        assert!(!d.is_ready(), "fresh event must wait for the quiet period");
+        d.last = Some(Instant::now() - WATCH_QUIET_PERIOD);
+        assert!(d.is_ready());
+        let mut d = DirtyState::default();
+        d.mark(true);
+        d.first = Some(Instant::now() - WATCH_MAX_DELAY);
+        assert!(d.is_ready(), "continuous writes must still refresh after max delay");
     }
 }

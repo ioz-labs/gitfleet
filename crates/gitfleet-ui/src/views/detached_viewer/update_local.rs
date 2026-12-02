@@ -108,6 +108,7 @@ impl GitFleetApp {
                 v.goto_line_visible = false;
                 v.quick_open_visible = !v.quick_open_visible;
                 v.quick_open_query.clear();
+                v.quick_open_sym_cache.take();
                 v.quick_open_selected = 0;
                 if v.quick_open_visible {
                     return text_input::focus(v.quick_open_input_id.clone());
@@ -122,6 +123,7 @@ impl GitFleetApp {
                 v.goto_line_visible = false;
                 v.quick_open_visible = true;
                 v.quick_open_query = "@".into();
+                v.quick_open_sym_cache.take();
                 v.quick_open_selected = 0;
                 Task::batch([
                     text_input::focus(v.quick_open_input_id.clone()),
@@ -395,6 +397,16 @@ impl GitFleetApp {
             // ── Explorer ─────────────────────────────────────────────────────
             DetachedAction::ExplorerFilterChanged(q) => {
                 v.explorer_filter = q;
+                Task::none()
+            }
+            DetachedAction::SearchResultsScrolled(vp) => {
+                v.search_scroll_y = vp.absolute_offset().y;
+                v.search_viewport_h = vp.bounds().height.max(1.0);
+                Task::none()
+            }
+            DetachedAction::ExplorerScrolled(vp) => {
+                v.explorer_scroll_y = vp.absolute_offset().y;
+                v.explorer_viewport_h = vp.bounds().height.max(1.0);
                 Task::none()
             }
             DetachedAction::ExplorerIgnoredDirLoaded(rid, rel_dir, listing) => {
@@ -1216,11 +1228,18 @@ impl GitFleetApp {
                 );
                 let scroll_task = if let Some(tab) = v.active_tab_mut() {
                     if is_edit {
-                        let coalesce = matches!(
+                        // Plain typing and runs of Backspace/Delete coalesce into one undo step
+                        // (each step stores a full-document snapshot).
+                        let coalesce = (matches!(
                             &action,
                             text_editor::Action::Edit(text_editor::Edit::Insert(ch))
                                 if *ch != '\n' && *ch != ' '
-                        ) && tab.editor_content.selection().is_none();
+                        ) || matches!(
+                            &action,
+                            text_editor::Action::Edit(
+                                text_editor::Edit::Backspace | text_editor::Edit::Delete
+                            )
+                        )) && tab.editor_content.selection().is_none();
                         tab.record_undo_snapshot(coalesce);
                     }
                     let task = crate::views::code_editor::perform_numbered_editor_action(

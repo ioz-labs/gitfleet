@@ -379,6 +379,24 @@ impl adv_text::Highlighter for CodeSyntaxHighlighter {
         if self.settings != *new_settings {
             let need_relex = self.settings.language != new_settings.language
                 || self.settings.theme_mode != new_settings.theme_mode;
+            let only_active_moved = !need_relex
+                && self.settings.search_query == new_settings.search_query
+                && self.settings.search_options == new_settings.search_options;
+            if only_active_moved {
+                // Only the old and new active-match lines change colour: restart highlighting at
+                // the earliest of them instead of line 0.
+                let from = [
+                    self.settings.active_match_line,
+                    new_settings.active_match_line,
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(self.current_line);
+                self.settings = new_settings.clone();
+                self.current_line = self.current_line.min(from);
+                return;
+            }
             self.settings = new_settings.clone();
             self.search_regex =
                 compile_optional_search(&self.settings.search_query, self.settings.search_options);

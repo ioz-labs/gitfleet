@@ -373,6 +373,11 @@ pub(crate) struct GitFleetApp {
     pub(crate) window_size: Size,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) pending_confirm: Option<PendingConfirm>,
+    /// Running network operation (push / fetch / pull) with live Git progress.
+    pub(crate) remote_progress: Option<gitfleet_git::RemoteProgressSnapshot>,
+    pub(crate) invalid_repo_prompt: Option<crate::app::types::InvalidRepoPrompt>,
+    /// Repos whose "became invalid" prompt was cancelled; not re-prompted until re-selected.
+    pub(crate) invalid_repo_dismissed: std::collections::HashSet<RepoId>,
     pub(crate) action_error: Option<ActionErrorState>,
     pub(crate) last_action_error: Option<ActionErrorState>,
     pub(crate) cherry_pick_modal: Option<CherryPickModalState>,
@@ -713,6 +718,9 @@ impl GitFleetApp {
             window_size: Size::new(1440.0, 900.0),
             context_menu: None,
             pending_confirm: None,
+            remote_progress: None,
+            invalid_repo_prompt: None,
+            invalid_repo_dismissed: std::collections::HashSet::new(),
             action_error: None,
             last_action_error: None,
             cherry_pick_modal: None,
@@ -986,6 +994,7 @@ impl GitFleetApp {
             || self.show_terminal_menu
             || self.context_menu.is_some()
             || self.pending_confirm.is_some()
+            || self.invalid_repo_prompt.is_some()
             || self.action_error.is_some()
             || self.cherry_pick_modal.is_some()
             || self.discard_modal.is_some()

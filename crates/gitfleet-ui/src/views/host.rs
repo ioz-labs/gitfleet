@@ -74,14 +74,75 @@ impl GitFleetApp {
         let repo_col_w = self
             .sidebar_width
             .clamp(236.0, (self.window_size.width * 0.30).max(248.0));
-        let show_ws_text = !has_sidebar || repo_col_w >= 256.0;
         let has_upstream = active_status.is_some_and(|s| s.upstream.is_some());
         let is_unpublished_local =
             has_repo && active_status.is_some_and(|s| !s.detached && s.upstream.is_none());
+        let live_pct = |kinds: &[gitfleet_git::RemoteOpKind]| {
+            self.remote_progress
+                .as_ref()
+                .filter(|rp| kinds.contains(&rp.kind))
+                .map(|rp| match rp.percent {
+                    Some(pct) => format!("{pct}%"),
+                    None => "…".to_string(),
+                })
+        };
+        let pull_label = if let Some(l) = live_pct(&[
+            gitfleet_git::RemoteOpKind::Pull,
+            gitfleet_git::RemoteOpKind::Fetch,
+        ]) {
+            l
+        } else if active_behind > 0 {
+            format!("Pull·{active_behind}")
+        } else {
+            "Pull".to_string()
+        };
+        let push_label = if let Some(l) = live_pct(&[gitfleet_git::RemoteOpKind::Push]) {
+            l
+        } else if is_unpublished_local {
+            "Publish".to_string()
+        } else if active_ahead > 0 {
+            format!("Push·{active_ahead}")
+        } else {
+            "Push".to_string()
+        };
+
+        // Zone 1 lives in a slot as wide as the Repositories sidebar. Estimate its content so the
+        // Pull / Sync / Push buttons are never clipped (e.g. narrow sidebar, 125% DPI, "Publish").
+        let est_label_w = |s: &str| (s.chars().count() as f32 * 6.8).max(icon_size::SM);
+        let est_split_w = |s: &str| est_label_w(s) + 2.0 * f32::from(split_pad_h) + 18.0;
+        let zone1_actions_w = est_split_w(&pull_label)
+            + est_split_w("Sync")
+            + est_split_w(&push_label)
+            + 3.0 // spacer
+            + 6.0 // row spacing
+            + 10.0; // slot padding
+        let ws_pill_icon_w = 40.0;
+        let ws_pill_text_w = ws_pill_icon_w + 8.0 + truncate_chars(&ws.name, 14).chars().count() as f32 * 6.8;
+        let show_ws_text =
+            !has_sidebar || repo_col_w >= (zone1_actions_w + ws_pill_text_w).max(256.0);
+        let zone1_w = repo_col_w.max(
+            zone1_actions_w
+                + if show_ws_text {
+                    ws_pill_text_w
+                } else {
+                    ws_pill_icon_w
+                },
+        );
+
+        // A workspace held by another running GitFleet instance is shown INSIDE the workspace pill
+        // (lock icon instead of the layers icon) so it never steals width from the Push button.
+        let ws_locked = !ownership.is_owner;
+        let ws_icon = |size: f32| {
+            if ws_locked {
+                icons::lock(size, p.warning_fg)
+            } else {
+                icons::layers(size, p.accent_fg)
+            }
+        };
 
         let ws_inner = if show_ws_text {
             row![
-                icons::layers(icon_size::XS, p.accent_fg),
+                ws_icon(icon_size::XS),
                 text(truncate_chars(&ws.name, 14))
                     .size(type_scale::CAPTION)
                     .font(theme::UI_FONT_MEDIUM)
@@ -93,43 +154,35 @@ impl GitFleetApp {
             .align_y(Alignment::Center)
         } else {
             row![
-                icons::layers(icon_size::SM, p.accent_fg),
+                ws_icon(icon_size::SM),
                 icons::chevron_down(10.0, p.text_muted),
             ]
             .spacing(3)
             .align_y(Alignment::Center)
         };
 
-        let ws_pill = tip(
-            mouse_area(
-                button(ws_inner)
-                    .padding([5, 6])
-                    .style(theme::subtle_btn(p))
-                    .on_press(Message::ToggleWorkspaceModal),
-            )
-            .on_right_press(Message::OpenContextMenu(ContextMenuTarget::WorkspacePill)),
-            "Workspace Manager (Switch, Rename & Blueprints) · Right-click for quick actions",
-            tooltip::Position::Bottom,
-            p,
-        );
+        let ws_pill_btn = mouse_area(
+            button(ws_inner)
+                .padding([5, 6])
+                .style(theme::subtle_btn(p))
+                .on_press(Message::ToggleWorkspaceModal),
+        )
+        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::WorkspacePill));
 
-        let lock_badge: Element<'_, Message> = if !ownership.is_owner {
+        let ws_pill: Element<'_, Message> = if ws_locked {
             let holder_line = match ownership.owner_pid {
-                Some(pid) => format!("Workspace lock is held by PID {pid}"),
-                None => "Workspace lock is held by another process".to_string(),
+                Some(pid) => format!("Workspace is open in another GitFleet window (PID {pid})"),
+                None => "Workspace is open in another GitFleet window".to_string(),
             };
             let tip_col = column![
                 text(holder_line).size(type_scale::CAPTION).color(p.warning_fg),
-                text("Click to claim workspace ownership and enable saving.")
+                text("Changes made here may be overwritten by the other window. Open Workspace Manager to claim ownership; it is re-acquired automatically when the other window closes.")
                     .size(type_scale::CAPTION)
                     .color(p.text_secondary),
             ]
             .spacing(3);
             tooltip(
-                button(icons::lock(icon_size::XS, p.warning_fg))
-                    .padding([5, 5])
-                    .style(theme::subtle_btn(p))
-                    .on_press(Message::TakeWorkspaceOwnership),
+                ws_pill_btn,
                 container(tip_col)
                     .padding([7, 10])
                     .max_width(320.0)
@@ -139,7 +192,12 @@ impl GitFleetApp {
             .gap(5)
             .into()
         } else {
-            Space::with_width(Length::Shrink).into()
+            tip(
+                ws_pill_btn,
+                "Workspace Manager (Switch, Rename & Blueprints) · Right-click for quick actions",
+                tooltip::Position::Bottom,
+                p,
+            )
         };
 
         // Single-action vertical button: centered icon over centered label (NO fake chevron).
@@ -272,22 +330,8 @@ impl GitFleetApp {
         };
 
         // ── Zone 1 (above Repositories pane): Workspace + Remote Split Actions (Pull ▾, Sync ▾, Push ▾) ──
-        let pull_label = if active_behind > 0 {
-            format!("Pull·{active_behind}")
-        } else {
-            "Pull".to_string()
-        };
-        let push_label = if is_unpublished_local {
-            "Publish".to_string()
-        } else if active_ahead > 0 {
-            format!("Push·{active_ahead}")
-        } else {
-            "Push".to_string()
-        };
-
         let repo_col_row = row![
             ws_pill,
-            lock_badge,
             Space::with_width(3.0),
             ribbon_split_btn(
                 icons::pull(
@@ -379,7 +423,7 @@ impl GitFleetApp {
         let repo_col_slot = container(repo_col_row)
             .padding([0, 5])
             .width(if has_sidebar {
-                Length::Fixed(repo_col_w)
+                Length::Fixed(zone1_w)
             } else {
                 Length::Shrink
             })
@@ -1052,6 +1096,10 @@ impl GitFleetApp {
 
         if self.show_update_modal {
             modal_layers.push(self.view_update_modal(p));
+        }
+
+        if let Some(prompt) = &self.invalid_repo_prompt {
+            modal_layers.push(self.view_invalid_repo_modal(p, prompt));
         }
 
         if let Some(confirm) = &self.pending_confirm {

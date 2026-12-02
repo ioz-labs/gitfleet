@@ -32,12 +32,30 @@ impl GitFleetApp {
                 if own.is_owner {
                     "Workspace Owner"
                 } else {
-                    "Locked by other PID"
+                    "Open in another GitFleet window"
                 },
                 if own.is_owner { p.success_fg } else { p.warning_fg },
                 if own.is_owner { p.success_bg } else { p.warning_bg },
             ),
+            if own.is_owner {
+                Element::from(Space::with_width(Length::Shrink))
+            } else {
+                tip(
+                    UiButton::new(p, "Claim")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Sm)
+                        .icon(icons::lock(icon_size::XS, p.warning_fg))
+                        .on_press(Message::TakeWorkspaceOwnership),
+                    match own.owner_pid {
+                        Some(_) => "Take ownership of this workspace from the other GitFleet window",
+                        None => "Take ownership of this workspace",
+                    },
+                    tooltip::Position::Bottom,
+                    p,
+                )
+            },
         ]
+        .spacing(space::SM)
         .align_y(Alignment::Center)
         .width(Length::Fill);
 

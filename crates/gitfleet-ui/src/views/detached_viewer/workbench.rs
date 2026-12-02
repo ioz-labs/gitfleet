@@ -938,9 +938,20 @@ fn render_studio_code_editor<'a>(
             String::new()
         },
         search_options: v.in_file_options,
-        active_match_line: active_match.map(|m| m.line_index),
-        active_match_cols: active_match.map(|m| (m.col_start, m.col_end)),
+        // Unwrapped mode paints the active match as a canvas quad (see `with_active_match`), so the
+        // highlighter settings stay identical while stepping Next/Prev → no full-document re-lex.
+        active_match_line: if v.editor_word_wrap {
+            active_match.map(|m| m.line_index)
+        } else {
+            None
+        },
+        active_match_cols: if v.editor_word_wrap {
+            active_match.map(|m| (m.col_start, m.col_end))
+        } else {
+            None
+        },
     };
+    let active_match_quad = active_match.map(|m| (m.line_index, m.col_start, m.col_end));
 
     let ed = text_editor(&tab.editor_content)
         .on_action(move |a| Message::Detached(win_id, DetachedAction::EditorAction(a)))
@@ -1097,7 +1108,8 @@ fn render_studio_code_editor<'a>(
             v.editor_font_size,
             v.editor_word_wrap,
         )
-        .with_indent_step(tab.indent_spaces),
+        .with_indent_step(tab.indent_spaces)
+        .with_active_match(active_match_quad),
         Some(Arc::clone(&tab.git_line_marks)),
         p,
         move |vp| Message::Detached(win_id, DetachedAction::EditorScrolled(vp)),

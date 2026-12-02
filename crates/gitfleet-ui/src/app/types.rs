@@ -273,7 +273,6 @@ pub(crate) enum ConfirmAction {
     DestroyRepoVault,
     DeleteVaultProfile { profile: String },
     ForceCommit { push_after: bool },
-    CommitAllWorkingTree { push_after: bool },
     ExecuteMerge { target: String, mode: MergeMode },
     FastForwardMerge { branch: String },
     ExecuteRebase { target: String },
@@ -484,34 +483,6 @@ impl PendingConfirm {
             },
             is_danger: true,
             action: ConfirmAction::DeleteBranches { names, force: true },
-        }
-    }
-
-    pub(crate) fn commit_all_working_tree(
-        file_count: usize,
-        preview_files: &[String],
-        push_after: bool,
-    ) -> Self {
-        let mut lines: Vec<String> = preview_files.iter().take(6).cloned().collect();
-        if file_count > lines.len() {
-            lines.push(format!("… and {} more file(s)", file_count - lines.len()));
-        }
-        Self {
-            title: "Do you want to commit all working tree changes?".into(),
-            message: "No file is staged yet. To commit all working tree changes, click Commit All. To stage individual changes, click Cancel."
-                .into(),
-            detail: if lines.is_empty() {
-                Some(format!("{file_count} changed file(s)"))
-            } else {
-                Some(format!("{file_count} changed file(s):\n{}", lines.join("\n")))
-            },
-            confirm_label: if push_after {
-                "Commit All & Push".into()
-            } else {
-                "Commit All".into()
-            },
-            is_danger: false,
-            action: ConfirmAction::CommitAllWorkingTree { push_after },
         }
     }
 
@@ -976,6 +947,15 @@ pub(crate) struct CommitModalFileEntry {
     pub(crate) path: String,
     pub(crate) state_label: String,
     pub(crate) selected: bool,
+}
+
+/// SmartGit-style prompt shown when the opened repository's folder was deleted / renamed / is no
+/// longer a Git repository.
+#[derive(Debug, Clone)]
+pub(crate) struct InvalidRepoPrompt {
+    pub(crate) repo_id: RepoId,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
